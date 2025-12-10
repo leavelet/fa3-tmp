@@ -397,6 +397,13 @@ struct CollectiveMainloopFwdSm90 {
         int const* const seqused_k = nullptr;
         int const* const leftpad_k = nullptr;
         int const* const seqlens_rotary = nullptr;
+        // Sparse Mask for Masked MHA (topk-based sparse attention)
+        int64_t const* sparse_mask_fine = nullptr;       // [total_q, max_k_blocks, num_int64_per_block] bitmap
+        bool const* sparse_mask_coarse = nullptr;        // [num_q_tiles, max_k_blocks] tile-level skip mask
+        int sparse_mask_max_k_blocks = 0;                // ceil(max_seqlen_k / kBlockN)
+        int64_t sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int64_per_block
+        int64_t sparse_mask_fine_k_stride = 0;           // = num_int64_per_block
+        int64_t sparse_mask_coarse_qtile_stride = 0;     // = max_k_blocks
     };
 
     // Device side kernel params
@@ -454,6 +461,13 @@ struct CollectiveMainloopFwdSm90 {
         int const* const seqused_k = nullptr;
         int const* const leftpad_k = nullptr;
         int const *const seqlens_rotary = nullptr;
+        // Sparse Mask for Masked MHA (topk-based sparse attention)
+        int64_t const* sparse_mask_fine = nullptr;       // [total_q, max_k_blocks, num_int64_per_block] bitmap
+        bool const* sparse_mask_coarse = nullptr;        // [num_q_tiles, max_k_blocks] tile-level skip mask
+        int sparse_mask_max_k_blocks = 0;                // ceil(max_seqlen_k / kBlockN)
+        int64_t sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int64_per_block
+        int64_t sparse_mask_fine_k_stride = 0;           // = num_int64_per_block
+        int64_t sparse_mask_coarse_qtile_stride = 0;     // = max_k_blocks
     };
 
     static Params
@@ -565,7 +579,12 @@ struct CollectiveMainloopFwdSm90 {
                 !Split ? 1 : args.num_splits,
                 args.kv_batch_idx,
                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
-                args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary};
+                args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary,
+                // Sparse Mask for Masked MHA
+                args.sparse_mask_fine, args.sparse_mask_coarse,
+                args.sparse_mask_max_k_blocks,
+                args.sparse_mask_fine_q_stride, args.sparse_mask_fine_k_stride,
+                args.sparse_mask_coarse_qtile_stride};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
