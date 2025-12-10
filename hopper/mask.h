@@ -163,4 +163,135 @@ struct Mask {
 
 };
 
+// SparseMask for Masked MHA (topk-based sparse attention)
+// This class handles bitmap-based sparse masking where each Q token has a set of valid K tokens
+// specified via a bitmap. No additional causal mask is needed since the NSA indexer already
+// ensures causality when generating topk_indices.
+template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma, bool SwapAB=false>
+struct SparseMask {
+
+    static_assert(!(PackGQA && SwapAB), "Cannot be both PackGQA and SwapAB");
+    
+    // Number of int64 words needed to represent kBlockN bits
+    static constexpr int kNumInt64PerBlock = (kBlockN + 63) / 64;
+
+    int const thread_idx;
+    int const seqlen_q, seqlen_k;
+    int64_t const* fine_mask_ptr;           // [total_q, max_k_blocks, num_int64_per_block]
+    bool const* coarse_mask_ptr;            // [num_q_tiles, max_k_blocks]
+    int const max_k_blocks;
+    int const fine_q_stride;                // = max_k_blocks * num_int64_per_block
+    int const fine_k_stride;                // = num_int64_per_block
+    int const coarse_qtile_stride;          // = max_k_blocks
+    cutlass::FastDivmod const qhead_per_khead_divmod;
+
+    CUTLASS_DEVICE
+    SparseMask(const int thread_idx, const int seqlen_q, const int seqlen_k,
+               int64_t const* fine_mask_ptr, bool const* coarse_mask_ptr,
+               int const max_k_blocks, int const fine_q_stride, int const fine_k_stride,
+               int const coarse_qtile_stride,
+               cutlass::FastDivmod const &qhead_per_khead_divmod)
+        : thread_idx(thread_idx)
+        , seqlen_q(seqlen_q)
+        , seqlen_k(seqlen_k)
+        , fine_mask_ptr(fine_mask_ptr)
+        , coarse_mask_ptr(coarse_mask_ptr)
+        , max_k_blocks(max_k_blocks)
+        , fine_q_stride(fine_q_stride)
+        , fine_k_stride(fine_k_stride)
+        , coarse_qtile_stride(coarse_qtile_stride)
+        , qhead_per_khead_divmod(qhead_per_khead_divmod)
+    {
+    };
+
+    // Check if an entire K-block should be skipped (coarse-grained)
+    // Returns true if the block should be SKIPPED (i.e., no valid tokens)
+    CUTLASS_DEVICE
+    bool should_skip_k_block(int const q_tile_idx, int const k_block_idx) const {
+        if (coarse_mask_ptr == nullptr) { return false; }
+        if (k_block_idx >= max_k_blocks) { return true; }
+        return !coarse_mask_ptr[q_tile_idx * coarse_qtile_stride + k_block_idx];
+    }
+
+    // Check if a single token is valid in the bitmap
+    CUTLASS_DEVICE
+    bool is_token_valid(int const q_idx, int const k_block_idx, int const token_in_block) const {
+        if (fine_mask_ptr == nullptr) { return true; }
+        if (k_block_idx >= max_k_blocks) { return false; }
+        
+        int const word_idx = token_in_block / 64;
+        int const bit_idx = token_in_block % 64;
+        
+        int64_t const* mask_ptr = fine_mask_ptr + q_idx * fine_q_stride + k_block_idx * fine_k_stride;
+        return (mask_ptr[word_idx] >> bit_idx) & 1;
+    }
+
+    // Apply fine-grained bitmap mask to the attention scores
+    // This sets invalid positions to -INFINITY
+    // NOTE: Caller must ensure fine_mask_ptr is valid (non-null) before calling this.
+    //       Use use_sparse_mask flag to decide whether to call this or regular Mask::apply.
+    template <bool Seqlenk_mask=false, typename Engine, typename Layout>
+    CUTLASS_DEVICE
+    void apply(Tensor<Engine, Layout> &tSrS, const int m_block, const int n_block, 
+               const int q_offset = 0) const {
+        static_assert(Layout::rank == 3, "Only support 3D Tensor");
+
+        auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
+        auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
+
+        static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
+
+        Tensor cS = cute::make_identity_tensor(Shape<Int<!SwapAB ? kBlockM : kBlockN>, Int<!SwapAB ? kBlockN : kBlockM>>{});
+        Tensor tScS = thread_mma.partition_C(cS);
+        Tensor tSrS_rowcol = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tSrS.layout()));
+        Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
+        Tensor t0ScS = thread0_mma.partition_C(cS);
+        Tensor t0ScS_rowcol = make_tensor(t0ScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(t0ScS.layout()));
+
+        int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
+        int const seqlenk_col_limit = seqlen_k - n_block * kBlockN - thread_col_offset;
+        int const k_block_idx = n_block;
+
+        // If PackGQA, we split the work of compute divmod among threads in the same row
+        static constexpr int kMmaThreadsPerRow = size<0, 0>(typename TiledMma::AtomLayoutC_TV{});
+        static_assert(cutlass::NumThreadsPerWarp % kMmaThreadsPerRow == 0);
+        static_assert(!PackGQA || CUTE_STATIC_V(size<0>(tSrS_rowcol)) <= kMmaThreadsPerRow);
+
+        #pragma unroll
+        for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
+            int row_idx;
+            if constexpr (!PackGQA) {
+                row_idx = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+            } else {
+                int mma_m_idx = qhead_per_khead_divmod.divide(m_block * kBlockM + get<Row>(tScS_rowcol(thread_idx % kMmaThreadsPerRow, _0{})));
+                row_idx = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
+            }
+            
+            int const q_idx = q_offset + row_idx;
+            
+            #pragma unroll
+            for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                int const col_idx = int(get<Col>(t0ScS_rowcol(_0{}, n)));
+                int const k_token_idx = n_block * kBlockN + col_idx + thread_col_offset;
+                int const token_in_block = col_idx + thread_col_offset;
+                
+                // Apply seqlen_k mask
+                bool is_valid = true;
+                if constexpr (Seqlenk_mask) {
+                    is_valid = (col_idx < seqlenk_col_limit);
+                }
+                
+                // Apply bitmap mask
+                if (is_valid && q_idx < seqlen_q) {
+                    is_valid = is_token_valid(q_idx, k_block_idx, token_in_block);
+                }
+                
+                if (!is_valid) {
+                    tSrS_rowcol(m, n) = -INFINITY; 
+                }
+            }
+        }
+    }
+};
+
 } // namespace flash

@@ -78,6 +78,8 @@ def _flash_attn_forward(
     num_splits: int = 1,
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
+    sparse_mask_fine: Optional[torch.Tensor] = None,
+    sparse_mask_coarse: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
@@ -90,6 +92,9 @@ def _flash_attn_forward(
     ]
     rotary_cos, rotary_sin = [maybe_contiguous(x) for x in (rotary_cos, rotary_sin)]
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
+    # Make sparse masks contiguous if provided
+    sparse_mask_fine = maybe_contiguous(sparse_mask_fine)
+    sparse_mask_coarse = maybe_contiguous(sparse_mask_coarse)
     out, softmax_lse, out_accum, softmax_lse_accum = flash_attn_3_cuda.fwd(
         q,
         k,
@@ -125,6 +130,8 @@ def _flash_attn_forward(
         num_splits,
         pack_gqa,
         sm_margin,
+        sparse_mask_fine,
+        sparse_mask_coarse,
     )
 
     if out_accum is None:
@@ -172,6 +179,8 @@ def _flash_attn_forward_fake(
     num_splits: int = 1,
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
+    sparse_mask_fine: Optional[torch.Tensor] = None,
+    sparse_mask_coarse: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
@@ -921,6 +930,107 @@ def flash_attn_varlen_func(
     )
 
 
+def flash_attn_varlen_func_sparse(
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    sparse_mask_fine,
+    sparse_mask_coarse,
+    seqused_q=None,
+    seqused_k=None,
+    softmax_scale=None,
+    qv=None,
+    q_descale=None, k_descale=None, v_descale=None,
+    window_size=(-1, -1),
+    attention_chunk=0,
+    softcap=0.0,
+    num_splits=1,
+    pack_gqa=None,
+    sm_margin=0,
+    return_softmax_lse=False,
+):
+    """
+    Variable-length flash attention with sparse mask support.
+    
+    This is a forward-only function (no backward pass) that supports topk-based
+    sparse attention masks for MLA (Multi-head Latent Attention).
+    
+    Arguments:
+        q: (total_q, nheads, headdim). Query tensor.
+        k: (total_k, nheads_k, headdim). Key tensor.
+        v: (total_k, nheads_k, headdim_v). Value tensor.
+        cu_seqlens_q: (batch + 1,), int32. Cumulative sequence lengths for queries.
+        cu_seqlens_k: (batch + 1,), int32. Cumulative sequence lengths for keys.
+        max_seqlen_q: int. Maximum query sequence length.
+        max_seqlen_k: int. Maximum key sequence length.
+        sparse_mask_fine: (total_q, max_k_blocks, num_int64_per_block), int64.
+            Fine-grained bitmap mask. Each bit indicates whether the corresponding
+            K token should be attended to. Use get_tile_size() to determine kBlockN.
+        sparse_mask_coarse: (num_q_tiles, max_k_blocks), bool.
+            Coarse-grained tile-level mask. True = load and compute this K-block,
+            False = skip entirely. Use get_tile_size() to determine kBlockM.
+        seqused_q: (batch,), int32. Optional. Actual sequence lengths for queries.
+        seqused_k: (batch,), int32. Optional. Actual sequence lengths for keys.
+        softmax_scale: float. Default to 1 / sqrt(headdim).
+        qv: Optional. Used for output projection.
+        q_descale, k_descale, v_descale: Optional. FP8 descaling tensors.
+        window_size: (left, right). Sliding window attention (not typically used with sparse mask).
+        attention_chunk: int. Attention chunking.
+        softcap: float. Softmax capping.
+        num_splits: int. Number of splits for split-KV optimization.
+        pack_gqa: Optional[bool]. Whether to use packed GQA.
+        sm_margin: int. SM margin for scheduling.
+        return_softmax_lse: bool. Whether to return softmax logsumexp.
+    
+    Returns:
+        out: (total_q, nheads, headdim_v). Output tensor.
+        softmax_lse [optional]: (nheads, total_q). Logsumexp if return_softmax_lse=True.
+    
+    Note:
+        - This function does NOT support backward pass (inference only).
+        - sparse_mask bypasses causal mask - ensure your mask already encodes causality.
+        - Use get_tile_size() to query kBlockM and kBlockN for mask generation.
+    """
+    if softmax_scale is None:
+        softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)
+    
+    out, softmax_lse, *rest = _flash_attn_forward(
+        q,
+        k,
+        v,
+        None, None,  # k_new, v_new
+        qv,  # qv
+        None,  # out
+        cu_seqlens_q,
+        cu_seqlens_k,
+        None,   # cu_seqlens_k_new
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        None, None, None,   # page_table, kv_batch_idx, leftpad_k,
+        None, None, None,  # rotary_cos/sin, seqlens_rotary
+        q_descale, k_descale, v_descale,
+        softmax_scale,
+        causal=False,  # Sparse mask handles causality
+        window_size_left=window_size[0],
+        window_size_right=window_size[1],
+        attention_chunk=attention_chunk,
+        softcap=softcap,
+        num_splits=num_splits,
+        pack_gqa=pack_gqa,
+        sm_margin=sm_margin,
+        sparse_mask_fine=sparse_mask_fine,
+        sparse_mask_coarse=sparse_mask_coarse,
+    )
+    
+    return (out, softmax_lse) if return_softmax_lse else out
+
+
 def flash_attn_combine(out_partial, lse_partial, out=None, out_dtype=None):
     return flash_attn_3_cuda.fwd_combine(out_partial, lse_partial, out, out_dtype)
 
@@ -1087,6 +1197,54 @@ def flash_attn_with_kvcache(
     )
     # return (out, softmax_lse) if return_softmax_lse else out
     return (out, softmax_lse, *rest) if return_softmax_lse else out
+
+
+def get_tile_size(
+    headdim: int,
+    headdim_v: Optional[int] = None,
+    qkv_dtype: torch.dtype = torch.bfloat16,
+    is_causal: bool = False,
+    window_size_left: int = -1,
+    window_size_right: int = -1,
+    has_softcap: bool = False,
+) -> Tuple[int, int]:
+    """
+    Query the tile size (kBlockM, kBlockN) that FlashAttention will use for the given configuration.
+    
+    This is essential for generating correctly shaped sparse masks for flash_attn_varlen_func_sparse.
+    The mask shapes depend on kBlockM (for coarse Q-tile granularity) and kBlockN (for K-block 
+    granularity and bitmap alignment).
+    
+    Arguments:
+        headdim: int. Head dimension for Q/K.
+        headdim_v: int. Head dimension for V. Default to headdim if None.
+        qkv_dtype: torch.dtype. Data type (torch.float16, torch.bfloat16, torch.float8_e4m3fn).
+        is_causal: bool. Whether causal attention is used.
+        window_size_left: int. Left window size for local attention (-1 = infinite).
+        window_size_right: int. Right window size for local attention (-1 = infinite).
+        has_softcap: bool. Whether softcapping is enabled.
+    
+    Returns:
+        Tuple[int, int]: (kBlockM, kBlockN) tile sizes.
+    
+    Example:
+        >>> kBlockM, kBlockN = get_tile_size(headdim=192, headdim_v=128, qkv_dtype=torch.bfloat16)
+        >>> print(kBlockM, kBlockN)  # Expected: 128, 128
+        >>> 
+        >>> # Use these to compute mask shapes
+        >>> num_int64_per_block = (kBlockN + 63) // 64  # = 2 for kBlockN=128
+        >>> max_k_blocks = (max_seqlen_k + kBlockN - 1) // kBlockN
+        >>> num_q_tiles = (total_q + kBlockM - 1) // kBlockM
+    """
+    return flash_attn_3_cuda.get_tile_size(
+        headdim,
+        headdim_v if headdim_v is not None else headdim,
+        qkv_dtype,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        has_softcap,
+    )
 
 
 def get_scheduler_metadata(
