@@ -272,7 +272,6 @@ struct SparseMask {
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                 int const col_idx = int(get<Col>(t0ScS_rowcol(_0{}, n)));
-                int const k_token_idx = n_block * kBlockN + col_idx + thread_col_offset;
                 int const token_in_block = col_idx + thread_col_offset;
                 
                 // Apply seqlen_k mask
