@@ -282,7 +282,10 @@ struct SparseMask {
                 }
                 
                 // Apply bitmap mask
-                if (is_valid && q_idx < seqlen_q) {
+                // Note: row_idx is the local index within current batch (0 to seqlen_q-1)
+                // q_idx is the global index in total_q (offset_q + row_idx)
+                // We check row_idx < seqlen_q to ensure we're within the current batch bounds
+                if (is_valid && row_idx < seqlen_q) {
                     is_valid = is_token_valid(q_idx, k_block_idx, token_in_block);
                 }
                 
