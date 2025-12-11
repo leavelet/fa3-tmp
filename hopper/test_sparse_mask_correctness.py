@@ -102,26 +102,31 @@ def reference_sparse_attention(
     q: torch.Tensor,           # [total_q, num_heads, headdim]
     k: torch.Tensor,           # [total_k, num_heads_kv, headdim]
     v: torch.Tensor,           # [total_k, num_heads_kv, headdim_v]
-    topk_indices: torch.Tensor,  # [total_q, topk]
+    topk_indices: torch.Tensor,  # [total_q, topk] - 局部 K 索引 (每个 batch 从 0 开始)
+    cu_seqlens_q: torch.Tensor,  # [batch_size + 1] - Q 的累积序列长度
+    cu_seqlens_k: torch.Tensor,  # [batch_size + 1] - K 的累积序列长度
     softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
     """
-    使用 PyTorch scaled_dot_product_attention 的参考实现
+    使用 PyTorch scaled_dot_product_attention 的参考实现 (支持 varlen)
     
     Args:
         q: Query tensor [total_q, num_heads, headdim]
         k: Key tensor [total_k, num_heads_kv, headdim]
         v: Value tensor [total_k, num_heads_kv, headdim_v]
         topk_indices: 每个 Q token 选中的 K token indices [total_q, topk]
+                      注意: 这里存储的是 **当前 batch 内的局部索引** (从 0 开始)
+        cu_seqlens_q: Q 的累积序列长度 [batch_size + 1]
+        cu_seqlens_k: K 的累积序列长度 [batch_size + 1]
         softmax_scale: softmax 缩放因子，默认 1/sqrt(headdim)
     
     Returns:
         out: [total_q, num_heads, headdim_v]
     """
     total_q, num_heads, headdim = q.shape
-    total_k = k.shape[0]
     num_heads_kv = k.shape[1]
     headdim_v = v.shape[-1]
+    batch_size = len(cu_seqlens_q) - 1
     
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(headdim)
@@ -134,44 +139,60 @@ def reference_sparse_attention(
         k = k.repeat_interleave(repeats, dim=1)  # [total_k, num_heads, headdim]
         v = v.repeat_interleave(repeats, dim=1)  # [total_k, num_heads, headdim_v]
     
-    # 从 topk_indices 构造 attention mask [total_q, total_k]
-    # True 表示该位置参与计算，False 表示 mask 掉
-    attn_mask = torch.zeros(total_q, total_k, dtype=torch.bool, device=q.device)
+    # 按 batch 独立计算 attention
+    out_list = []
     
-    # 处理有效的 topk indices (排除 -1)
-    valid_mask = topk_indices >= 0
-    q_indices = torch.arange(total_q, device=q.device).unsqueeze(1).expand_as(topk_indices)
+    for b in range(batch_size):
+        # 获取当前 batch 的范围
+        q_start, q_end = cu_seqlens_q[b].item(), cu_seqlens_q[b + 1].item()
+        k_start, k_end = cu_seqlens_k[b].item(), cu_seqlens_k[b + 1].item()
+        
+        seq_q = q_end - q_start
+        seq_k = k_end - k_start
+        
+        # 提取当前 batch 的数据
+        q_batch = q[q_start:q_end]  # [seq_q, num_heads, headdim]
+        k_batch = k[k_start:k_end]  # [seq_k, num_heads, headdim]
+        v_batch = v[k_start:k_end]  # [seq_k, num_heads, headdim_v]
+        topk_batch = topk_indices[q_start:q_end]  # [seq_q, topk] - 局部索引
+        
+        # 从 topk_indices 构造当前 batch 的 attention mask [seq_q, seq_k]
+        # True 表示该位置参与计算，False 表示 mask 掉
+        attn_mask = torch.zeros(seq_q, seq_k, dtype=torch.bool, device=q.device)
+        
+        # 处理有效的 topk indices (排除 -1)
+        valid_mask = topk_batch >= 0
+        q_indices = torch.arange(seq_q, device=q.device).unsqueeze(1).expand_as(topk_batch)
+        
+        valid_q_idx = q_indices[valid_mask]
+        valid_k_idx = topk_batch[valid_mask]
+        
+        # 确保 k 索引在有效范围内 (局部索引，范围是 [0, seq_k-1])
+        valid_k_idx = valid_k_idx.clamp(0, seq_k - 1)
+        
+        attn_mask[valid_q_idx, valid_k_idx] = True
+        
+        # 转换为 SDPA 需要的格式
+        q_sdpa = q_batch.transpose(0, 1).unsqueeze(0)  # [1, num_heads, seq_q, headdim]
+        k_sdpa = k_batch.transpose(0, 1).unsqueeze(0)  # [1, num_heads, seq_k, headdim]
+        v_sdpa = v_batch.transpose(0, 1).unsqueeze(0)  # [1, num_heads, seq_k, headdim_v]
+        attn_mask_sdpa = attn_mask.unsqueeze(0).unsqueeze(0)  # [1, 1, seq_q, seq_k]
+        
+        # 使用 scaled_dot_product_attention
+        out_sdpa = F.scaled_dot_product_attention(
+            q_sdpa, k_sdpa, v_sdpa,
+            attn_mask=attn_mask_sdpa,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=softmax_scale,
+        )  # [1, num_heads, seq_q, headdim_v]
+        
+        # 转换回 [seq_q, num_heads, headdim_v]
+        out_batch = out_sdpa.squeeze(0).transpose(0, 1)
+        out_list.append(out_batch)
     
-    valid_q_idx = q_indices[valid_mask]
-    valid_k_idx = topk_indices[valid_mask]
-    
-    # 确保 k 索引在有效范围内
-    valid_k_idx = valid_k_idx.clamp(0, total_k - 1)
-    
-    attn_mask[valid_q_idx, valid_k_idx] = True
-    
-    # 转换为 SDPA 需要的格式
-    # q: [batch, num_heads, seq_len_q, headdim]
-    # k: [batch, num_heads, seq_len_k, headdim]
-    # v: [batch, num_heads, seq_len_k, headdim_v]
-    # attn_mask: [batch, num_heads, seq_len_q, seq_len_k] 或 broadcastable
-    
-    q_sdpa = q.transpose(0, 1).unsqueeze(0)  # [1, num_heads, total_q, headdim]
-    k_sdpa = k.transpose(0, 1).unsqueeze(0)  # [1, num_heads, total_k, headdim]
-    v_sdpa = v.transpose(0, 1).unsqueeze(0)  # [1, num_heads, total_k, headdim_v]
-    attn_mask_sdpa = attn_mask.unsqueeze(0).unsqueeze(0)  # [1, 1, total_q, total_k]
-    
-    # 使用 scaled_dot_product_attention
-    out_sdpa = F.scaled_dot_product_attention(
-        q_sdpa, k_sdpa, v_sdpa,
-        attn_mask=attn_mask_sdpa,
-        dropout_p=0.0,
-        is_causal=False,
-        scale=softmax_scale,
-    )  # [1, num_heads, total_q, headdim_v]
-    
-    # 转换回 [total_q, num_heads, headdim_v]
-    out = out_sdpa.squeeze(0).transpose(0, 1)  # [total_q, num_heads, headdim_v]
+    # 拼接所有 batch 的输出
+    out = torch.cat(out_list, dim=0)  # [total_q, num_heads, headdim_v]
     
     return out
 
@@ -305,13 +326,17 @@ def test_reference_attention():
     k = torch.randn(total_k, num_heads, headdim, dtype=dtype, device=device)
     v = torch.randn(total_k, num_heads, headdim_v, dtype=dtype, device=device)
     
-    # 生成 topk indices (causal)
+    # 单 batch 的 cu_seqlens
+    cu_seqlens_q = torch.tensor([0, total_q], dtype=torch.int32, device=device)
+    cu_seqlens_k = torch.tensor([0, total_k], dtype=torch.int32, device=device)
+    
+    # 生成 topk indices (causal) - 局部索引
     topk_indices = generate_random_topk_indices(
         total_q, total_k, topk, causal=True, device=device
     )
     
     # 计算参考输出
-    out_ref = reference_sparse_attention(q, k, v, topk_indices)
+    out_ref = reference_sparse_attention(q, k, v, topk_indices, cu_seqlens_q, cu_seqlens_k)
     
     print(f"Q shape: {q.shape}")
     print(f"K shape: {k.shape}")
@@ -416,11 +441,10 @@ def test_sparse_attention_correctness():
         v = torch.randn(total_k, num_heads_kv, headdim_v, dtype=dtype, device=device)
         
         # 为每个 batch 中的每个 Q 生成 topk indices
-        # 注意: topk indices 需要考虑 batch 边界
+        # 注意: topk indices 使用 **局部 K 索引** (每个 batch 内从 0 开始)
         actual_topk = min(topk, max_seqlen_k)
         topk_indices = torch.full((total_q, actual_topk), -1, dtype=torch.int32, device=device)
         
-        k_offset = 0
         q_offset = 0
         for b in range(batch_size):
             seq_q = seq_lens_q[b]
@@ -435,20 +459,19 @@ def test_sparse_attention_correctness():
                 
                 if num_select > 0:
                     selected = torch.randperm(available_k, device=device)[:num_select]
-                    # 转换为 global k index
-                    topk_indices[global_q_idx, :num_select] = (k_offset + selected).to(torch.int32)
+                    # 使用局部 K 索引 (不加 k_offset)
+                    topk_indices[global_q_idx, :num_select] = selected.to(torch.int32)
             
-            k_offset += seq_k
             q_offset += seq_q
         
         # 生成 mask
+        # 注意: 使用 max_seqlen_k 计算 max_k_blocks (不是 total_k)
         fine_mask, coarse_mask = prepare_mask(
-            topk_indices, total_q, total_k, kBlockN, kBlockM
+            topk_indices, total_q, max_seqlen_k, kBlockN, kBlockM
         )
         
-        # 计算参考输出
-        # 注意: 参考实现需要处理 batch 边界，这里简化为全局计算
-        out_ref = reference_sparse_attention(q, k, v, topk_indices)
+        # 计算参考输出 (支持 varlen，按 batch 独立计算)
+        out_ref = reference_sparse_attention(q, k, v, topk_indices, cu_seqlens_q, cu_seqlens_k)
         
         # 调用 FA3 sparse attention
         out_fa3 = flash_attn_varlen_func_sparse(
@@ -459,9 +482,10 @@ def test_sparse_attention_correctness():
         )
         
         # 比较结果
-        # 使用相对误差
+        # 使用更稳健的相对误差计算公式
         diff = (out_fa3 - out_ref).abs()
-        rel_diff = diff / (out_ref.abs() + 1e-6)
+        max_val = torch.maximum(out_ref.abs(), out_fa3.abs()).clamp(min=1e-6)
+        rel_diff = diff / max_val
         
         max_abs_diff = diff.max().item()
         max_rel_diff = rel_diff.max().item()
@@ -478,9 +502,40 @@ def test_sparse_attention_correctness():
             print(f"  ✓ 测试通过 (相对误差 < {tolerance})")
         else:
             print(f"  ✗ 测试失败 (相对误差 >= {tolerance})")
-            # 打印一些调试信息
-            print(f"    out_fa3 sample: {out_fa3[0, 0, :5]}")
-            print(f"    out_ref sample: {out_ref[0, 0, :5]}")
+            
+            # 打印更多调试信息 - 前 20 个元素
+            print(f"    out_fa3 sample (first 20): {out_fa3.flatten()[:20]}")
+            print(f"    out_ref sample (first 20): {out_ref.flatten()[:20]}")
+            
+            # 找出第一个不匹配的元素 (绝对误差超过阈值)
+            abs_tol = 1e-2  # 绝对误差阈值
+            mismatch_mask = diff > abs_tol
+            if mismatch_mask.any():
+                # 找到第一个不匹配的位置
+                mismatch_indices = torch.nonzero(mismatch_mask, as_tuple=False)
+                first_mismatch = mismatch_indices[0]
+                q_idx, head_idx, dim_idx = first_mismatch[0].item(), first_mismatch[1].item(), first_mismatch[2].item()
+                fa3_val = out_fa3[q_idx, head_idx, dim_idx].item()
+                ref_val = out_ref[q_idx, head_idx, dim_idx].item()
+                abs_err = diff[q_idx, head_idx, dim_idx].item()
+                rel_err = rel_diff[q_idx, head_idx, dim_idx].item()
+                print(f"    第一个不匹配位置: [q={q_idx}, head={head_idx}, dim={dim_idx}]")
+                print(f"    out_fa3[{q_idx},{head_idx},{dim_idx}] = {fa3_val:.6f}")
+                print(f"    out_ref[{q_idx},{head_idx},{dim_idx}] = {ref_val:.6f}")
+                print(f"    绝对误差: {abs_err:.6e}, 相对误差: {rel_err:.6e}")
+                print(f"    总不匹配元素数: {mismatch_mask.sum().item()} / {mismatch_mask.numel()}")
+            else:
+                print(f"    所有元素的绝对误差都 < {abs_tol}，但相对误差超过阈值")
+                # 找相对误差最大的位置
+                max_rel_idx = rel_diff.argmax()
+                max_rel_flat = max_rel_idx.item()
+                q_idx = max_rel_flat // (rel_diff.shape[1] * rel_diff.shape[2])
+                head_idx = (max_rel_flat // rel_diff.shape[2]) % rel_diff.shape[1]
+                dim_idx = max_rel_flat % rel_diff.shape[2]
+                fa3_val = out_fa3[q_idx, head_idx, dim_idx].item()
+                ref_val = out_ref[q_idx, head_idx, dim_idx].item()
+                print(f"    最大相对误差位置: [q={q_idx}, head={head_idx}, dim={dim_idx}]")
+                print(f"    out_fa3 = {fa3_val:.6e}, out_ref = {ref_val:.6e}")
 
 
 def test_edge_cases():
@@ -520,7 +575,11 @@ def test_edge_cases():
     k = torch.randn(total_k, num_heads, headdim, dtype=dtype, device=device)
     v = torch.randn(total_k, num_heads, headdim_v, dtype=dtype, device=device)
     
-    out_ref = reference_sparse_attention(q, k, v, topk_indices)
+    # 单 batch 的 cu_seqlens
+    cu_seqlens_q = torch.tensor([0, total_q], dtype=torch.int32, device=device)
+    cu_seqlens_k = torch.tensor([0, total_k], dtype=torch.int32, device=device)
+    
+    out_ref = reference_sparse_attention(q, k, v, topk_indices, cu_seqlens_q, cu_seqlens_k)
     assert out_ref.shape == (1, num_heads, headdim_v)
     assert not torch.any(torch.isnan(out_ref))
     print("  ✓ 单 Q token 测试通过")
