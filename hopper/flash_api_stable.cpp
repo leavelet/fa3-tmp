@@ -1888,6 +1888,59 @@ void boxed_mha_fwd_get_scheduler_metadata(
     stack[0] = from(scheduler_metadata);
 }
 
+// Get kBlockM and kBlockN for sparse mask preparation
+// This is needed by the caller to generate masks with the correct block size
+std::tuple<int64_t, int64_t>
+mha_get_tile_size(
+        int64_t headdim,
+        int64_t headdim_v,
+        torch::headeronly::ScalarType qkv_dtype,
+        bool is_causal,
+        int64_t window_size_left,
+        int64_t window_size_right,
+        bool has_softcap) {
+    
+    // Compute is_local
+    bool is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
+    
+    // Get element size for tile_size calculation
+    int element_size = (qkv_dtype == torch::headeronly::ScalarType::Float8_e4m3fn) ? 1 : 2;
+    
+    // Round up headdim
+    int d_rounded = round_up_headdim(headdim);
+    int dv_rounded = (headdim_v == headdim) ? d_rounded : round_up_headdimv(headdim_v);
+    
+    // Get tile sizes from tile_size_fwd_sm90
+    // Note: We use SM90 tile size since sparse mask is only supported on Hopper
+    auto kBlockMN = tile_size_fwd_sm90(d_rounded, dv_rounded, is_causal, is_local, 
+                                        element_size, false /*v_colmajor*/, 
+                                        false /*paged_kv_non_TMA*/, has_softcap);
+    
+    int kBlockM = std::get<0>(kBlockMN);
+    int kBlockN = std::get<1>(kBlockMN);
+    
+    return {kBlockM, kBlockN};
+}
+
+void boxed_mha_get_tile_size(
+    StableIValue* stack,
+    uint64_t num_args,
+    uint64_t num_outputs
+) {
+    auto headdim = to<int64_t>(stack[0]);
+    auto headdim_v = to<int64_t>(stack[1]);
+    auto qkv_dtype = to<torch::headeronly::ScalarType>(stack[2]);
+    auto is_causal = to<bool>(stack[3]);
+    auto window_size_left = to<int64_t>(stack[4]);
+    auto window_size_right = to<int64_t>(stack[5]);
+    auto has_softcap = to<bool>(stack[6]);
+
+    auto [kBlockM, kBlockN] = mha_get_tile_size(headdim, headdim_v, qkv_dtype, is_causal, window_size_left, window_size_right, has_softcap);
+
+    stack[0] = from(kBlockM);
+    stack[1] = from(kBlockN);
+}
+
 STABLE_TORCH_LIBRARY(flash_attn_3, m) {
     m.def("fwd("
         "Tensor q,"
@@ -1977,6 +2030,14 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "int num_splits = 0,"
         "bool? pack_gqa = None,"
         "int sm_margin = 0) -> Tensor");
+    m.def("get_tile_size("
+        "int headdim,"
+        "int headdim_v,"
+        "ScalarType qkv_dtype,"
+        "bool is_causal = False,"
+        "int window_size_left = -1,"
+        "int window_size_right = -1,"
+        "bool has_softcap = False) -> (int, int)");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
@@ -1984,4 +2045,5 @@ STABLE_TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
     m.impl("bwd", &boxed_mha_bwd);
     m.impl("fwd_combine", &boxed_mha_combine);
     m.impl("get_scheduler_metadata", &boxed_mha_fwd_get_scheduler_metadata);
+    m.impl("get_tile_size", &boxed_mha_get_tile_size);
 }
