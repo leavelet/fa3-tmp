@@ -237,7 +237,6 @@ struct SparseMask {
         static_assert(Layout::rank == 3, "Only support 3D Tensor");
 
         auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
-        auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
 
         static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
 
@@ -245,11 +244,7 @@ struct SparseMask {
         Tensor tScS = thread_mma.partition_C(cS);
         Tensor tSrS_rowcol = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tSrS.layout()));
         Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
-        Tensor t0ScS = thread0_mma.partition_C(cS);
-        Tensor t0ScS_rowcol = make_tensor(t0ScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(t0ScS.layout()));
 
-        int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
-        int const seqlenk_col_limit = seqlen_k - n_block * kBlockN - thread_col_offset;
         int const k_block_idx = n_block;
 
         // If PackGQA, we split the work of compute divmod among threads in the same row
@@ -259,11 +254,13 @@ struct SparseMask {
 
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
+            // Compute Global Row Index (Q index)
             int row_idx;
+            int local_row = get<Row>(tScS_rowcol(m, _0{}));
             if constexpr (!PackGQA) {
-                row_idx = get<Row>(tScS_rowcol(m, _0{})) + m_block * kBlockM;
+                row_idx = local_row + m_block * kBlockM;
             } else {
-                int mma_m_idx = qhead_per_khead_divmod.divide(m_block * kBlockM + get<Row>(tScS_rowcol(thread_idx % kMmaThreadsPerRow, _0{})));
+                int mma_m_idx = qhead_per_khead_divmod.divide(m_block * kBlockM + local_row);
                 row_idx = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
             }
             
@@ -271,13 +268,13 @@ struct SparseMask {
             
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
-                int const col_idx = int(get<Col>(t0ScS_rowcol(_0{}, n)));
-                int const token_in_block = col_idx + thread_col_offset;
+                // Compute Column Index (Token in Block) directly from current thread's slice
+                int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
                 
                 // Apply seqlen_k mask
                 bool is_valid = true;
                 if constexpr (Seqlenk_mask) {
-                    is_valid = (col_idx < seqlenk_col_limit);
+                    is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
                 }
                 
                 // Apply bitmap mask
