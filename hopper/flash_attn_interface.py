@@ -1236,7 +1236,12 @@ def get_tile_size(
         >>> max_k_blocks = (max_seqlen_k + kBlockN - 1) // kBlockN
         >>> num_q_tiles = (total_q + kBlockM - 1) // kBlockM
     """
+    # Create a dummy CUDA tensor to trigger PyTorch dispatcher to route to CUDA backend.
+    # This tensor is not actually used, it just helps dispatcher determine the backend.
+    dummy_tensor = torch.empty(0, device="cuda", dtype=qkv_dtype)
+    
     return flash_attn_3_cuda.get_tile_size(
+        dummy_tensor,
         headdim,
         headdim_v if headdim_v is not None else headdim,
         qkv_dtype,

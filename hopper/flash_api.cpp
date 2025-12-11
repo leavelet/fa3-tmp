@@ -1810,6 +1810,7 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "bool? pack_gqa = None,"
         "int sm_margin = 0) -> Tensor");
     m.def("get_tile_size("
+        "Tensor dummy,"
         "int headdim,"
         "int headdim_v,"
         "ScalarType qkv_dtype,"
@@ -1823,6 +1824,7 @@ TORCH_LIBRARY(flash_attn_3, m) {
 // This is needed by the caller to generate masks with the correct block size
 std::tuple<int64_t, int64_t>
 mha_get_tile_size(
+        at::Tensor dummy,  // Dummy tensor for PyTorch dispatcher (not used)
         int64_t headdim,
         int64_t headdim_v,
         at::ScalarType qkv_dtype,
@@ -1830,6 +1832,7 @@ mha_get_tile_size(
         int64_t window_size_left,
         int64_t window_size_right,
         bool has_softcap) {
+    (void)dummy;  // Suppress unused parameter warning
     
     // Compute is_local
     bool is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
