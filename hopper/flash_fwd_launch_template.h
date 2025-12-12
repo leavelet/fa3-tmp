@@ -131,7 +131,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.seqused_q, params.seqused_k,
         params.leftpad_k, params.seqlens_rotary,
         // Sparse Mask for Masked MHA (topk-based sparse attention)
-        params.sparse_mask_fine, params.sparse_mask_coarse,
+        params.sparse_mask_fine, params.sparse_mask_coarse, params.cu_m_blocks_q,
         params.sparse_mask_max_k_blocks,
         params.sparse_mask_fine_q_stride, params.sparse_mask_fine_k_stride,
         params.sparse_mask_coarse_qtile_stride

@@ -178,7 +178,8 @@ struct SparseMask {
     int const thread_idx;
     int const seqlen_q, seqlen_k;
     int64_t const* fine_mask_ptr;           // [total_q, max_k_blocks, num_int64_per_block]
-    bool const* coarse_mask_ptr;            // [num_q_tiles, max_k_blocks]
+    bool const* coarse_mask_ptr;            // [total_m_blocks, max_k_blocks]
+    int const* cu_m_blocks_q;               // [batch + 1] cumulative Q tiles per batch
     int const max_k_blocks;
     int const fine_q_stride;                // = max_k_blocks * num_int64_per_block
     int const fine_k_stride;                // = num_int64_per_block
@@ -188,6 +189,7 @@ struct SparseMask {
     CUTLASS_DEVICE
     SparseMask(const int thread_idx, const int seqlen_q, const int seqlen_k,
                int64_t const* fine_mask_ptr, bool const* coarse_mask_ptr,
+               int const* cu_m_blocks_q,
                int const max_k_blocks, int const fine_q_stride, int const fine_k_stride,
                int const coarse_qtile_stride,
                cutlass::FastDivmod const &qhead_per_khead_divmod)
@@ -196,6 +198,7 @@ struct SparseMask {
         , seqlen_k(seqlen_k)
         , fine_mask_ptr(fine_mask_ptr)
         , coarse_mask_ptr(coarse_mask_ptr)
+        , cu_m_blocks_q(cu_m_blocks_q)
         , max_k_blocks(max_k_blocks)
         , fine_q_stride(fine_q_stride)
         , fine_k_stride(fine_k_stride)
@@ -206,11 +209,13 @@ struct SparseMask {
 
     // Check if an entire K-block should be skipped (coarse-grained)
     // Returns true if the block should be SKIPPED (i.e., no valid tokens)
+    // Uses (bidb, m_block) to compute global Q tile index via cu_m_blocks_q
     CUTLASS_DEVICE
-    bool should_skip_k_block(int const q_tile_idx, int const k_block_idx) const {
-        if (coarse_mask_ptr == nullptr) { return false; }
+    bool should_skip_k_block(int const bidb, int const m_block, int const k_block_idx) const {
+        if (coarse_mask_ptr == nullptr || cu_m_blocks_q == nullptr) { return false; }
         if (k_block_idx >= max_k_blocks) { return true; }
-        return !coarse_mask_ptr[q_tile_idx * coarse_qtile_stride + k_block_idx];
+        int const global_q_tile_idx = cu_m_blocks_q[bidb] + m_block;
+        return !coarse_mask_ptr[global_q_tile_idx * coarse_qtile_stride + k_block_idx];
     }
 
     // Check if a single token is valid in the bitmap

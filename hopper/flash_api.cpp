@@ -170,6 +170,7 @@ void set_params_fprop(Flash_fwd_params &params,
     params.use_sparse_mask = false;
     params.sparse_mask_fine = nullptr;
     params.sparse_mask_coarse = nullptr;
+    params.cu_m_blocks_q = nullptr;
 }
 
 void set_params_dgrad(Flash_bwd_params &params,
@@ -712,7 +713,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         int64_t sm_margin,
         // Sparse mask for Masked MHA (topk-based sparse attention)
         std::optional<at::Tensor> sparse_mask_fine_,   // [total_q, max_k_blocks, num_int64_per_block] int64
-        std::optional<at::Tensor> sparse_mask_coarse_  // [num_q_tiles, max_k_blocks] bool
+        std::optional<at::Tensor> sparse_mask_coarse_, // [total_m_blocks, max_k_blocks] bool
+        std::optional<at::Tensor> cu_m_blocks_q_       // [batch + 1] int32, Q tile cumulative count
         ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -1202,6 +1204,15 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                                            params.is_e4m3 ? 1 : 2, false /*v_colmajor*/, false /*paged_kv_non_TMA*/, params.softcap > 0.f);
         params.sparse_mask_k_block_size = std::get<1>(kBlockMN);  // kBlockN
         params.sparse_mask_q_tile_size = std::get<0>(kBlockMN);   // kBlockM
+        
+        // Handle cu_m_blocks_q for coarse mask indexing in varlen mode
+        if (cu_m_blocks_q_.has_value()) {
+            auto cu_m_blocks_q = cu_m_blocks_q_.value();
+            CHECK_DEVICE(cu_m_blocks_q); CHECK_CONTIGUOUS(cu_m_blocks_q);
+            TORCH_CHECK(cu_m_blocks_q.dtype() == torch::kInt32, "cu_m_blocks_q must have dtype int32");
+            TORCH_CHECK(cu_m_blocks_q.size(0) == batch_size + 1, "cu_m_blocks_q must have shape [batch_size + 1]");
+            params.cu_m_blocks_q = cu_m_blocks_q.data_ptr<int>();
+        }
         
         // Sparse mask constraints
         TORCH_CHECK(params.arch >= 90, "Sparse mask is only supported on SM90+ (Hopper)");
@@ -1755,7 +1766,8 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "bool? pack_gqa = None,"
         "int sm_margin = 0,"
         "Tensor? sparse_mask_fine = None,"
-        "Tensor? sparse_mask_coarse = None) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "Tensor? sparse_mask_coarse = None,"
+        "Tensor? cu_m_blocks_q = None) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
