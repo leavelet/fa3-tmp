@@ -830,6 +830,36 @@ struct CollectiveMainloopFwdSm90 {
                 --n_block;
             }
             if (n_block < n_block_min) {
+                // No valid K-blocks to process - need to properly handle barriers before returning
+                int warp_idx_in_warpgroup = __shfl_sync(0xffffffff, (threadIdx.x / 32) % 4, 0);
+                static constexpr bool SingleProducerWarp = NumProducerThreads == cutlass::NumThreadsPerWarp;
+                
+                if constexpr (Use_TMA_Q) {
+                    // Wait for the MMA warpgroups to signal that smem_q is ready
+                    if (SingleProducerWarp || warp_idx_in_warpgroup == 0) {
+                        cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
+                    }
+                    // Arrive at barrier_Q so mma function won't hang waiting for Q
+                    if ((SingleProducerWarp || warp_idx_in_warpgroup == 0) && cute::elect_one_sync()) {
+                        shared_storage.pipelines.barrier_Q.arrive();
+                        if constexpr (HasQv) {
+                            shared_storage.pipelines.barrier_Qv.arrive();
+                        }
+                    }
+                } else {
+                    // Non-TMA Q path
+                    cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK + NumProducerThreads, static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
+                    auto &barrier_Q = shared_storage.pipelines.barrier_Q;
+                    barrier_Q.arrive();
+                    if constexpr (HasQv) {
+                        auto &barrier_Qv = shared_storage.pipelines.barrier_Qv;
+                        barrier_Qv.arrive();
+                    }
+                }
+                
+                // Wait for barrier_O to ensure proper synchronization
+                shared_storage.pipelines.barrier_O.wait((work_idx + 1) % 2);
+                
                 scheduler_prefetch();
                 ++work_idx;
                 return;  // No valid K-blocks to process
