@@ -380,26 +380,48 @@ def test_sparse_attention_correctness():
     # Test Configs (Using exact DeepSeek v3.2 parameters)
     # kBlockM=128, kBlockN=128, so we need to test crossing block boundaries
     test_configs = [
-        # (batch_size, seq_lens_q, seq_lens_k, num_heads, num_heads_kv)
-        # MLA Mode: num_heads_kv = num_heads (Unabsorbed mode has expanded K/V)
+        # --- Group 1: Standard Prefill (Causal, SeqQ = SeqK) ---
+        
+        # 1. The "Dense" Range (Baseline check)
+        # Even though logic routes to Dense MHA, running Sparse Kernel here ensures 
+        # it behaves like Dense when topk >= seqlen.
+        (1, [128], [128], num_heads, num_heads),          # 1 Block
+        (1, [2048], [2048], num_heads, num_heads),        # Exactly at Dense threshold (16 Blocks)
 
-        # 1. Block aligned
-        (1, [256], [256], num_heads, num_heads),        # Exactly 2 blocks
-        (1, [512], [1024], num_heads, num_heads),       # Exactly 4/8 blocks
+        # 2. The "Masked MHA" Threshold Transition
+        # Critical test: 2049 crosses the 2048 topk threshold and 16x128 block boundary.
+        (1, [2049], [2049], num_heads, num_heads),        # 2048 + 1 (Boundary check)
+        (1, [2176], [2176], num_heads, num_heads),        # 2048 + 128 (17 Blocks full)
 
-        # 2. Crossing block boundaries (seq_len is not a multiple of kBlockN=128)
-        (1, [300], [300], num_heads, num_heads),        # 300 = 2*128 + 44, crosses 3 blocks
-        (1, [150], [350], num_heads, num_heads),        # Q=150, K=350 both unaligned
-        (1, [65], [193], num_heads, num_heads),         # Less than 1 block to crossing 2 blocks
+        # 3. Deep "Masked MHA" Territory (High Sparsity)
+        # Here seq_len > topk (2048), so mask must actively filter blocks.
+        (1, [4096], [4096], num_heads, num_heads),        # 2x TopK, 50% sparsity
+        (1, [8192], [8192], num_heads, num_heads),        # 4x TopK, 75% sparsity (Upper limit of Masked MHA)
+        
+        # 4. Unaligned "Masked MHA" lengths
+        # Testing odd lengths to verify bit-level masking within a block.
+        (1, [3000], [3000], num_heads, num_heads),        # Unaligned mid-range
+        (1, [5555], [5555], num_heads, num_heads),        # Unaligned long-range
 
-        # 3. Varlen (Mixed aligned and unaligned)
-        (2, [128, 256], [256, 512], num_heads, num_heads),      # Aligned varlen
-        (2, [100, 200], [250, 400], num_heads, num_heads),      # Unaligned varlen
-        (3, [64, 129, 257], [130, 260, 500], num_heads, num_heads),  # Multi-batch unaligned
+        # --- Group 2: Mixed Batch (Varlen Stress Test) ---
+        
+        # 5. Mixed Regimes in one batch
+        # Batch contains: [Dense Range, Threshold, Sparse Range]
+        # This tests if cu_seqlens and offsets are handled correctly when mixing modes.
+        (3, [512, 2050, 4096], [512, 2050, 4096], num_heads, num_heads),
 
-        # 4. Medium sequences (Simulating actual usage: topk < seq_k)
-        (1, [2048], [4096], num_heads, num_heads),      # Large sequence, topk=2048 < seq_k=4096
-        (1, [3000], [5000], num_heads, num_heads),      # Unaligned large sequence
+        # --- Group 3: Prefix / History Reuse (Short Q, Long K) ---
+        # Simulates the "Prefill" phase of a chat where K includes history.
+        # Although often handled by Decode, FA3 Varlen supports seq_q != seq_k.
+        
+        # 6. Append to Context
+        # Q is short (new input), K is long (history + new input).
+        # Q tokens need to attend to TopK tokens selected from the full K history.
+        (1, [128], [4096], num_heads, num_heads),         # 1 Block Q, 32 Blocks K
+        (1, [500], [8192], num_heads, num_heads),         # Unaligned Q, Max K
+        
+        # 7. Multi-turn Mix
+        (2, [128, 1024], [2048, 6000], num_heads, num_heads),
     ]
 
     # Get tile size
@@ -667,7 +689,6 @@ def test_all_valid_mask():
             for word_idx in range(fine_mask.shape[2]):
                 word = fine_mask[q_idx, block_idx, word_idx].item()
                 actual_bits += bin(word).count('1')
-    print(f"Expected valid bits: {expected_bits}, Actual: {actual_bits}")
 
     # Compute reference output (All valid, essentially standard attention)
     out_ref = reference_sparse_attention(q, k, v, topk_indices, cu_seqlens_q, cu_seqlens_k)
