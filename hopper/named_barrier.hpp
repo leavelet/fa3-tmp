@@ -56,6 +56,7 @@ enum class FwdNamedBarriers {
     QueryRotated = 5,
     PFull = 6,
     PEmpty = 7,
+    MaskProducerSync = 8,
 };
 
 enum class BwdNamedBarriers {

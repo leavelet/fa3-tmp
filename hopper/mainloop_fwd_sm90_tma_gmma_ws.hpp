@@ -69,6 +69,11 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
+    static constexpr int kNumInt64PerBlock = (kBlockN + 63) / 64;
+    static constexpr int kMaskStageBytes = kBlockM * kNumInt64PerBlock * sizeof(int64_t);
+    static constexpr int kMaskSizeBits = kBlockM * kBlockN; 
+    static constexpr int kMaskSizeBytes = kMaskSizeBits / 8;
+    static_assert(kMaskSizeBytes % 16 == 0, "Mask size needs to be 128-bit aligned for optimal TMA");
 
     using SeqlenInfo_t = flash::SeqlenInfoQKNewK<Varlen, AppendKV>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local, PackGQA, Split>;
@@ -116,6 +121,22 @@ struct CollectiveMainloopFwdSm90 {
     using TiledMmaPV_RS = decltype(cute::make_tiled_mma(
         cute::GMMA::rs_op_selector<Element, Element, ElementAccum, TileShape_MNK_PV, GMMA::Major::K, MmaMajorV>(),
         AtomLayoutPV{}));
+
+    // Only for SparseMask
+    using SmemLayoutMask = Layout<
+        Shape<Int<kBlockM>, Int<kNumInt64PerBlock>, Int<kStages>>,
+        Stride<Int<kNumInt64PerBlock>, _1, Int<kBlockM * kNumInt64PerBlock>>
+    >;
+    using GmemTiledCopyMask = cute::SM90_TMA_LOAD;
+
+    using TMA_Mask = decltype( make_tma_copy(
+        cute::SM90_TMA_LOAD{},
+        make_tensor(make_gmem_ptr(static_cast<int64_t const*>(nullptr)), 
+                    Shape<int, int>{},              // (total_q, max_k_blocks * kNumInt64PerBlock)
+                    Stride<int64_t, _1>{}),         // (q_stride, 1)
+        SmemLayoutMask{}(_, _, 0),                  // smem layout for one stage
+        Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
+        _1{})); 
 
     static constexpr int NumMmaThreadsQK = size(TiledMmaQK{});
     static constexpr int NumMmaThreads = size(TiledMmaPV{});
@@ -275,9 +296,19 @@ struct CollectiveMainloopFwdSm90 {
         ClusterShape{}));
     using TMA_Qv = std::conditional_t<HasQv, TMA_Qv_, std::nullptr_t>;
 
+    // if Use_TMA_KV && !PackGQA && Has_sparse_mask, mask will be loaded by TMA, add to TmaTransactionBytesK
+    static constexpr bool Use_TMA_SparseMask = Use_TMA_KV && !PackGQA && Has_sparse_mask;
+    using SmemMask_t = std::conditional_t<
+        Has_sparse_mask,
+        cute::array_aligned<int64_t, kBlockM * kNumInt64PerBlock * kStages, 128>,
+        cute::array<int64_t, 0>  // 空数组，不占用空间
+    >;
+
     // Set the bytes transferred in this TMA transaction (may involve multiple issues)
     static constexpr uint32_t TmaTransactionBytesQ = static_cast<uint32_t>(size(SmemLayoutQ{}) * cutlass::sizeof_bits_v<Element> / 8);
-    static constexpr uint32_t TmaTransactionBytesK = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutK{})) * cutlass::sizeof_bits_v<Element> / 8);
+    static constexpr uint32_t TmaTransactionBytesK =
+        static_cast<uint32_t>(size(take<0, 2>(SmemLayoutK{})) * cutlass::sizeof_bits_v<Element> / 8) +
+        (Use_TMA_SparseMask ? static_cast<uint32_t>(kMaskStageBytes) : 0);
     static constexpr uint32_t TmaTransactionBytesV = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutVt{})) * cutlass::sizeof_bits_v<Element> / 8);
     static constexpr uint32_t TmaTransactionBytesQv = static_cast<uint32_t>(size(SmemLayoutQv{}) * cutlass::sizeof_bits_v<Element> / 8);
 
@@ -311,6 +342,7 @@ struct CollectiveMainloopFwdSm90 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
+        SmemMask_t smem_mask;
     };
 
     struct TensorStorageWithPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
@@ -319,6 +351,7 @@ struct CollectiveMainloopFwdSm90 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
         SmemP_t smem_p;
+        SmemMask_t smem_mask;
     };
     struct TensorStorageWithPScaleNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
@@ -327,6 +360,7 @@ struct CollectiveMainloopFwdSm90 {
         SmemQv_t smem_qv;
         SmemP_t smem_p;
         SmemScale_t smem_scale;
+        SmemMask_t smem_mask;
     };
 
     using TensorStorageNoTranspose = std::conditional_t<
@@ -345,6 +379,7 @@ struct CollectiveMainloopFwdSm90 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
         SmemScale_t smem_scale;
+        SmemMask_t smem_mask;
     };
 
     using TensorStorage = std::conditional_t<!Transpose_V, TensorStorageNoTranspose, TensorStorageTransposeV>;
@@ -447,6 +482,7 @@ struct CollectiveMainloopFwdSm90 {
         TMA_K tma_load_K_new;
         TMA_V tma_load_V_new;
         TMA_Qv tma_load_Qv;
+        TMA_Mask tma_load_mask;
         float const softmax_scale_log2;
         float const* ptr_q_descale, *ptr_k_descale, *ptr_v_descale;
         StrideDescale const stride_q_descale, stride_k_descale, stride_v_descale;
@@ -470,6 +506,7 @@ struct CollectiveMainloopFwdSm90 {
         int64_t sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int64_per_block
         int64_t sparse_mask_fine_k_stride = 0;           // = num_int64_per_block
         int64_t sparse_mask_coarse_qtile_stride = 0;     // = max_k_blocks
+        cute::Shape<int32_t, int32_t> shape_Mask;       // (total_q, max_k_blocks * kNumInt64PerBlock)
     };
 
     static Params
@@ -527,6 +564,26 @@ struct CollectiveMainloopFwdSm90 {
                 return nullptr;
             }
         }();
+
+        auto shape_Mask = make_shape(
+            get<0>(args.shape_Q) * (Varlen ? 1 : get<3>(args.shape_Q)),
+            args.sparse_mask_max_k_blocks * kNumInt64PerBlock
+        );
+
+        Tensor mMask = make_tensor(
+            make_gmem_ptr(reinterpret_cast<int64_t const*>(args.sparse_mask_fine)),
+            make_shape(get<0>(shape_Mask), args.sparse_mask_max_k_blocks * kNumInt64PerBlock),
+            make_stride(args.sparse_mask_fine_q_stride, _1{})
+        );
+
+        TMA_Mask tma_load_mask = make_tma_copy(
+            GmemTiledCopyMask{},                    // SM90_TMA_LOAD
+            mMask,
+            SmemLayoutMask{}(_, _, 0),              // smem layout for one stage
+            Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},  // tile shape
+            _1{}                                     // no cluster (unicast)
+        );
+
         // If PackGQA, reshape Q to be ((qhead_per_khead, seqlen_q), head_size, nhead_k, batch_size)
         int const qhead_per_khead = !PackGQA ? 1 : cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K));
         auto const shape_Q_packed = cute::conditional_return<!PackGQA>(
@@ -572,7 +629,7 @@ struct CollectiveMainloopFwdSm90 {
                 cutlass::FastDivmod(page_size),  // page_size_divmod
                 cutlass::FastDivmod(!args.ptr_pagetable ? 1 : cute::ceil_div(page_size, kBlockN)),  // blockN_per_page_size_divmod
                 cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
-                tma_load_Q, tma_load_K, tma_load_V, tma_load_K_new, tma_load_V_new, tma_load_Qv,
+                tma_load_Q, tma_load_K, tma_load_V, tma_load_K_new, tma_load_V_new, tma_load_Qv, tma_load_mask,
                 !Has_softcap ? float(args.softmax_scale * M_LOG2E) : float(args.softcap_val * M_LOG2E),
                 args.ptr_q_descale, args.ptr_k_descale, args.ptr_v_descale,
                 args.stride_q_descale, args.stride_k_descale, args.stride_v_descale,
@@ -586,7 +643,9 @@ struct CollectiveMainloopFwdSm90 {
                 args.sparse_mask_fine, args.sparse_mask_coarse, args.cu_m_blocks_q,
                 args.sparse_mask_max_k_blocks,
                 args.sparse_mask_fine_q_stride, args.sparse_mask_fine_k_stride,
-                args.sparse_mask_coarse_qtile_stride};
+                args.sparse_mask_coarse_qtile_stride,
+                shape_Mask
+            };
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -672,6 +731,16 @@ struct CollectiveMainloopFwdSm90 {
             }
         }();
         Tensor sQv = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_qv.data()), SmemLayoutQv{});
+        // Only used if HasSparseMask
+        Tensor sMask = [&] {
+            if constexpr (Has_sparse_mask) {
+                return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_mask.data()),
+                                    make_layout(make_shape(Int<kBlockM>{}, Int<kNumInt64PerBlock>{}, Int<kStages>{}),
+                                                make_stride(Int<kNumInt64PerBlock>{}, _1{}, Int<kBlockM * kNumInt64PerBlock>{})));
+            } else {
+                return nullptr;
+            }
+        }();
 
         int const thread_idx = threadIdx.x % NumProducerThreads;
         int const bidh_kv = !PackGQA ? params.qhead_per_khead_divmod.divide(bidh) : bidh;
@@ -777,9 +846,54 @@ struct CollectiveMainloopFwdSm90 {
                 mcast_mask_kv |= (uint16_t(1) << block_layout(m, cluster_local_block_id.y, _0{}));
             }
         }
+        
+        auto load_Mask = [&](int const n_block, int const stage_idx, bool should_load_KV) {
+            if constexpr (!Has_sparse_mask) return;
+
+            if constexpr (Use_TMA_SparseMask) {
+                if (should_load_KV) {
+                    // Use domain_offset to correctly handle offset_q (same pattern as Q/K loading)
+                    Tensor mMask_full = params.tma_load_mask.get_tma_tensor(params.shape_Mask);
+                    Tensor gMask = local_tile(
+                        domain_offset(make_coord(seqlen_info.offset_q, _0{}), mMask_full),
+                        Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
+                        make_coord(m_block, n_block));
+                    
+                    auto block_tma_mask = params.tma_load_mask.get_slice(_0{});
+                    copy(params.tma_load_mask.with(*pipeline_k.producer_get_barrier(smem_pipe_write), 
+                                                    0 /*mcast_mask*/, 
+                                                    TMA::CacheHintSm90::EVICT_LAST),
+                        block_tma_mask.partition_S(gMask),
+                        block_tma_mask.partition_D(sMask(_, _, stage_idx)));
+                }
+            } else {
+                int64_t const* base_ptr = params.sparse_mask_fine + n_block * params.sparse_mask_fine_k_stride;
+                
+                for (int i = thread_idx; i < kBlockM * kNumInt64PerBlock; i += NumProducerThreads) {
+                    int row = i / kNumInt64PerBlock;
+                    int word = i % kNumInt64PerBlock;
+                    
+                    int q_idx_local;  // local index within batch (0 to seqlen_q-1)
+                    if constexpr (!PackGQA) {
+                        q_idx_local = m_block * kBlockM + row;
+                    } else {
+                        q_idx_local = params.qhead_per_khead_divmod.divide(m_block * kBlockM + row);
+                    }
+
+                    int64_t* dst = &sMask(row, word, stage_idx);
+                    if (q_idx_local < seqlen_info.seqlen_q) {
+                        // Add offset_q to convert local index to global index in sparse_mask_fine
+                        int64_t const* src = base_ptr + (seqlen_info.offset_q + q_idx_local) * params.sparse_mask_fine_q_stride + word;
+                        cutlass::arch::cp_async<8>(dst, src, true);
+                    }
+                    // out bound values will not be used
+                }
+                cutlass::arch::cp_async_commit_group();
+            }
+        };
 
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
-            pipeline_k.producer_acquire(smem_pipe_write);
+            // pipeline_k.producer_acquire(smem_pipe_write);
             if constexpr (!PagedKVNonTMA) {
                 auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_K_TMA();
                 copy(params.tma_load_K.with(*pipeline_k.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
@@ -787,7 +901,7 @@ struct CollectiveMainloopFwdSm90 {
             } else {
                 constexpr bool Seqlenk_mask = decltype(need_seqlenk_masking_type)::value;
                 paged_kv_manager.template load_K<Seqlenk_mask>(n_block, sK_pi(_, _, smem_pipe_write.index()));
-                pipeline_k.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
+                // pipeline_k.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
             }
         };
 
@@ -879,9 +993,52 @@ struct CollectiveMainloopFwdSm90 {
             }
             if constexpr (Transpose_V) { load_V(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/); }
             // if (thread_idx == 0) { printf("Producer: main load, before load_K, index = %d\n", smem_pipe_write.index());}
-            load_K(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/);
+            // load_K(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/);
             // if (thread_idx == 0) { printf("Producer: main load, after load K, index = %d\n", smem_pipe_write.index());}
         }
+
+        auto load_k_with_mask = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
+
+            // Mask loading logic:
+            // A. Acquire
+            if (should_load_KV) {
+                pipeline_k.producer_acquire(smem_pipe_write);
+            }
+
+            // B. issue K load. 
+            // For TMA K load AND TMA mask load, no need to sync: Use_TMA_KV = true, Use_TMA_SparseMask = true
+            // For TMA K load NOT TMA mask load, load mask before K load and sync: Use_TMA_KV = true, Use_TMA_SparseMask = false
+            // For non-TMA K load and non-TMA mask load, trigger mask load first, do producer commit: Use_TMA_KV = false, Use_TMA_SparseMask = false
+            // non-TMA K load and TMA mask load should nver happen
+            if constexpr (Use_TMA_KV) {
+                if constexpr (Use_TMA_SparseMask) {
+                    if (should_load_KV) {
+                        load_Mask(n_block, smem_pipe_write.index(), should_load_KV);
+                        load_K(n_block, smem_pipe_write, need_seqlenk_masking_type /*Seqlenk_mask*/);
+                    }
+                } else {
+                    load_Mask(n_block, smem_pipe_write.index(), should_load_KV);
+                    // Need to sync here to make sure mask is loaded before K load
+                    cutlass::arch::cp_async_wait<0>();
+                    cutlass::arch::NamedBarrier::sync(
+                        NumProducerThreads,
+                        static_cast<uint32_t>(FwdNamedBarriers::MaskProducerSync) /*id*/
+                    );
+                    // trigger K load
+                    if (should_load_KV) {
+                        load_K(n_block, smem_pipe_write, need_seqlenk_masking_type/*Seqlenk_mask*/);
+                    }
+                }
+            } else { // non-TMA K load
+                if (should_load_KV) {
+                    load_Mask(n_block, smem_pipe_write.index(), should_load_KV);
+                    load_K(n_block, smem_pipe_write, need_seqlenk_masking_type /*Seqlenk_mask*/);
+                    pipeline_k.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
+                }
+            }
+        };
+
+        load_k_with_mask(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/);
 
         if constexpr (Use_TMA_Q) {
             // Wait for the MMA warpgroups to signal that smem_q is ready
@@ -948,7 +1105,7 @@ struct CollectiveMainloopFwdSm90 {
                     paged_kv_manager.load_page_table_TMA(n_block);
                 }
                 if constexpr (Transpose_V) { load_V(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/); }
-                load_K(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/);
+                load_k_with_mask(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/);
                 if constexpr (!Transpose_V) {
                     if constexpr (IntraWGOverlap) {
                         load_V(n_block_prev, smem_pipe_write_v, cute::true_type{} /*Seqlenk_mask*/);
@@ -1066,6 +1223,14 @@ struct CollectiveMainloopFwdSm90 {
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
         Tensor sV = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutVtMma{});
+        Tensor sMask = [&] {
+            if constexpr (Has_sparse_mask) {
+                return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_mask.data()),
+                                SmemLayoutMask{});
+            } else {
+                return nullptr;
+            }
+        }();
         Tensor sP = [&] {
             if constexpr (MmaPV_is_RS) {
                 // We might not have smem_p if !MmaPV_is_RS, just use smem_q as a placeholder since we don't use it
@@ -1148,9 +1313,8 @@ struct CollectiveMainloopFwdSm90 {
         // Note: When Has_sparse_mask is true, we don't need causal mask since NSA indexer already ensures causality
         [[maybe_unused]] flash::SparseMask<kBlockM, kBlockN, PackGQA, TiledMmaQK> sparse_mask(
             thread_idx, seqlen_q, seqlen_k,
-            params.sparse_mask_fine, params.sparse_mask_coarse, params.cu_m_blocks_q,
+            params.sparse_mask_coarse, params.cu_m_blocks_q,
             params.sparse_mask_max_k_blocks,
-            params.sparse_mask_fine_q_stride, params.sparse_mask_fine_k_stride,
             params.sparse_mask_coarse_qtile_stride,
             params.qhead_per_khead_divmod
         );
@@ -1255,7 +1419,8 @@ struct CollectiveMainloopFwdSm90 {
             scoremod_premask_fn(tSrS);
             // Apply mask: use sparse_mask when Has_sparse_mask, otherwise use regular causal/local mask
             if constexpr (Has_sparse_mask) {
-                sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
             } else {
                 mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
             }
@@ -1322,7 +1487,8 @@ struct CollectiveMainloopFwdSm90 {
             // Coarse-grained skip: must be in sync with load function
             if constexpr (Has_sparse_mask) {
                 auto sparse_mask_fn = [&](auto& tSrS, int n_block) {
-                    sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                    int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                    sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
                 };
                 #pragma unroll 1
                 for (; n_block >= n_block_min; --n_block) {
@@ -1450,7 +1616,8 @@ struct CollectiveMainloopFwdSm90 {
             // First iteration mask function: use sparse_mask when Has_sparse_mask
             auto first_iter_mask_fn = [&](auto& tSrS, int n_block) {
                 if constexpr (Has_sparse_mask) {
-                    sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                    int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                    sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
                 } else {
                     mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
                 }
@@ -1460,7 +1627,8 @@ struct CollectiveMainloopFwdSm90 {
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) {
                     if constexpr (Has_sparse_mask) {
-                        sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                        int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                        sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
                     } else {
                         mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
                     }

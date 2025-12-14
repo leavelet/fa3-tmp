@@ -177,31 +177,25 @@ struct SparseMask {
 
     int const thread_idx;
     int const seqlen_q, seqlen_k;
-    int64_t const* fine_mask_ptr;           // [total_q, max_k_blocks, num_int64_per_block]
     bool const* coarse_mask_ptr;            // [total_m_blocks, max_k_blocks]
     int const* cu_m_blocks_q;               // [batch + 1] cumulative Q tiles per batch
     int const max_k_blocks;
-    int const fine_q_stride;                // = max_k_blocks * num_int64_per_block
-    int const fine_k_stride;                // = num_int64_per_block
     int const coarse_qtile_stride;          // = max_k_blocks
     cutlass::FastDivmod const qhead_per_khead_divmod;
 
     CUTLASS_DEVICE
     SparseMask(const int thread_idx, const int seqlen_q, const int seqlen_k,
-               int64_t const* fine_mask_ptr, bool const* coarse_mask_ptr,
+            bool const* coarse_mask_ptr,
                int const* cu_m_blocks_q,
-               int const max_k_blocks, int const fine_q_stride, int const fine_k_stride,
+               int const max_k_blocks,
                int const coarse_qtile_stride,
                cutlass::FastDivmod const &qhead_per_khead_divmod)
         : thread_idx(thread_idx)
         , seqlen_q(seqlen_q)
         , seqlen_k(seqlen_k)
-        , fine_mask_ptr(fine_mask_ptr)
         , coarse_mask_ptr(coarse_mask_ptr)
         , cu_m_blocks_q(cu_m_blocks_q)
         , max_k_blocks(max_k_blocks)
-        , fine_q_stride(fine_q_stride)
-        , fine_k_stride(fine_k_stride)
         , coarse_qtile_stride(coarse_qtile_stride)
         , qhead_per_khead_divmod(qhead_per_khead_divmod)
     {
@@ -218,80 +212,68 @@ struct SparseMask {
         return !coarse_mask_ptr[global_q_tile_idx * coarse_qtile_stride + k_block_idx];
     }
 
-    // Check if a single token is valid in the bitmap
+    // Check whether token is valid based on block idx
     CUTLASS_DEVICE
-    bool is_token_valid(int const q_idx, int const k_block_idx, int const token_in_block) const {
-        if (fine_mask_ptr == nullptr) { return true; }
-        if (k_block_idx >= max_k_blocks) { return false; }
-        
+    bool is_token_valid_in_block(int64_t const* mask_tile_ptr, int const m_in_block, int const token_in_block) const {
+        // mask_tile_ptr points to smem_mask[stage], which is [kBlockM, kNumInt64PerBlock]
         int const word_idx = token_in_block / 64;
         int const bit_idx = token_in_block % 64;
-        
-        int64_t const* mask_ptr = fine_mask_ptr + q_idx * fine_q_stride + k_block_idx * fine_k_stride;
-        return (mask_ptr[word_idx] >> bit_idx) & 1;
+
+        int64_t const mask_val = mask_tile_ptr[m_in_block * kNumInt64PerBlock + word_idx];
+        return (mask_val >> bit_idx) & 1;
     }
 
     // Apply fine-grained bitmap mask to the attention scores
     // This sets invalid positions to -INFINITY
-    // NOTE: Caller must ensure fine_mask_ptr is valid (non-null) before calling this.
     //       Use use_sparse_mask flag to decide whether to call this or regular Mask::apply.
     template <bool Seqlenk_mask=false, typename Engine, typename Layout>
     CUTLASS_DEVICE
     void apply(Tensor<Engine, Layout> &tSrS, const int m_block, const int n_block, 
-               const int q_offset = 0) const {
-        static_assert(Layout::rank == 3, "Only support 3D Tensor");
-
+               int64_t const* mask_tile_ptr) const {
         auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
 
         static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
-
+        
+        Tensor tSrS_rowcol = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tSrS.layout()));
         Tensor cS = cute::make_identity_tensor(Shape<Int<!SwapAB ? kBlockM : kBlockN>, Int<!SwapAB ? kBlockN : kBlockM>>{});
         Tensor tScS = thread_mma.partition_C(cS);
-        Tensor tSrS_rowcol = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tSrS.layout()));
         Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
 
-        int const k_block_idx = n_block;
-
-        // If PackGQA, we split the work of compute divmod among threads in the same row
+        // PackGQA: Threads in the same row need consistent Q-head info
         static constexpr int kMmaThreadsPerRow = size<0, 0>(typename TiledMma::AtomLayoutC_TV{});
-        static_assert(cutlass::NumThreadsPerWarp % kMmaThreadsPerRow == 0);
-        static_assert(!PackGQA || CUTE_STATIC_V(size<0>(tSrS_rowcol)) <= kMmaThreadsPerRow);
 
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
-            // Compute Global Row Index (Q index)
-            int row_idx;
             int local_row = get<Row>(tScS_rowcol(m, _0{}));
+
+            int row_idx_logical;
             if constexpr (!PackGQA) {
-                row_idx = local_row + m_block * kBlockM;
+                row_idx_logical = local_row + m_block * kBlockM;
             } else {
+                // PackGQA: m_block is packaged, get logical Q index 
                 int mma_m_idx = qhead_per_khead_divmod.divide(m_block * kBlockM + local_row);
-                row_idx = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
+                row_idx_logical = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
             }
-            
-            int const q_idx = q_offset + row_idx;
-            
+            if (row_idx_logical >= seqlen_q) {
+                #pragma unroll
+                for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+                continue;
+            }
+
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
-                // Compute Column Index (Token in Block) directly from current thread's slice
                 int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
-                
-                // Apply seqlen_k mask
                 bool is_valid = true;
                 if constexpr (Seqlenk_mask) {
                     is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
                 }
-                
-                // Apply bitmap mask
-                // Note: row_idx is the local index within current batch (0 to seqlen_q-1)
-                // q_idx is the global index in total_q (offset_q + row_idx)
-                // We check row_idx < seqlen_q to ensure we're within the current batch bounds
-                if (is_valid && row_idx < seqlen_q) {
-                    is_valid = is_token_valid(q_idx, k_block_idx, token_in_block);
+                if (is_valid) {
+                    is_valid = is_token_valid_in_block(mask_tile_ptr, local_row, token_in_block);
                 }
-                
                 if (!is_valid) {
-                    tSrS_rowcol(m, n) = -INFINITY; 
+                    tSrS_rowcol(m, n) = -INFINITY;
                 }
             }
         }
