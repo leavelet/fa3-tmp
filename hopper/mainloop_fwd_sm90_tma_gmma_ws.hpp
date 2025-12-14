@@ -848,47 +848,49 @@ struct CollectiveMainloopFwdSm90 {
         }
         
         auto load_Mask = [&](int const n_block, int const stage_idx, bool should_load_KV) {
-            if constexpr (!Has_sparse_mask) return;
-
-            if constexpr (Use_TMA_SparseMask) {
-                if (should_load_KV) {
-                    // Use domain_offset to correctly handle offset_q (same pattern as Q/K loading)
-                    Tensor mMask_full = params.tma_load_mask.get_tma_tensor(params.shape_Mask);
-                    Tensor gMask = local_tile(
-                        domain_offset(make_coord(seqlen_info.offset_q, _0{}), mMask_full),
-                        Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
-                        make_coord(m_block, n_block));
-                    
-                    auto block_tma_mask = params.tma_load_mask.get_slice(_0{});
-                    copy(params.tma_load_mask.with(*pipeline_k.producer_get_barrier(smem_pipe_write), 
-                                                    0 /*mcast_mask*/, 
-                                                    TMA::CacheHintSm90::EVICT_LAST),
-                        block_tma_mask.partition_S(gMask),
-                        block_tma_mask.partition_D(sMask(_, _, stage_idx)));
-                }
+            if constexpr (!Has_sparse_mask) {
+                return;
             } else {
-                int64_t const* base_ptr = params.sparse_mask_fine + n_block * params.sparse_mask_fine_k_stride;
-                
-                for (int i = thread_idx; i < kBlockM * kNumInt64PerBlock; i += NumProducerThreads) {
-                    int row = i / kNumInt64PerBlock;
-                    int word = i % kNumInt64PerBlock;
+                if constexpr (Use_TMA_SparseMask) {
+                    if (should_load_KV) {
+                        // Use domain_offset to correctly handle offset_q (same pattern as Q/K loading)
+                        Tensor mMask_full = params.tma_load_mask.get_tma_tensor(params.shape_Mask);
+                        Tensor gMask = local_tile(
+                            domain_offset(make_coord(seqlen_info.offset_q, _0{}), mMask_full),
+                            Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
+                            make_coord(m_block, n_block));
+                        
+                        auto block_tma_mask = params.tma_load_mask.get_slice(_0{});
+                        copy(params.tma_load_mask.with(*pipeline_k.producer_get_barrier(smem_pipe_write), 
+                                                        0 /*mcast_mask*/, 
+                                                        TMA::CacheHintSm90::EVICT_LAST),
+                            block_tma_mask.partition_S(gMask),
+                            block_tma_mask.partition_D(sMask(_, _, stage_idx)));
+                    }
+                } else {
+                    int64_t const* base_ptr = params.sparse_mask_fine + n_block * params.sparse_mask_fine_k_stride;
                     
-                    int q_idx_local;  // local index within batch (0 to seqlen_q-1)
-                    if constexpr (!PackGQA) {
-                        q_idx_local = m_block * kBlockM + row;
-                    } else {
-                        q_idx_local = params.qhead_per_khead_divmod.divide(m_block * kBlockM + row);
-                    }
+                    for (int i = thread_idx; i < kBlockM * kNumInt64PerBlock; i += NumProducerThreads) {
+                        int row = i / kNumInt64PerBlock;
+                        int word = i % kNumInt64PerBlock;
+                        
+                        int q_idx_local;  // local index within batch (0 to seqlen_q-1)
+                        if constexpr (!PackGQA) {
+                            q_idx_local = m_block * kBlockM + row;
+                        } else {
+                            q_idx_local = params.qhead_per_khead_divmod.divide(m_block * kBlockM + row);
+                        }
 
-                    int64_t* dst = &sMask(row, word, stage_idx);
-                    if (q_idx_local < seqlen_info.seqlen_q) {
-                        // Add offset_q to convert local index to global index in sparse_mask_fine
-                        int64_t const* src = base_ptr + (seqlen_info.offset_q + q_idx_local) * params.sparse_mask_fine_q_stride + word;
-                        flash::cp_async_cg_zfill(dst, src, true);
+                        int64_t* dst = &sMask(row, word, stage_idx);
+                        if (q_idx_local < seqlen_info.seqlen_q) {
+                            // Add offset_q to convert local index to global index in sparse_mask_fine
+                            int64_t const* src = base_ptr + (seqlen_info.offset_q + q_idx_local) * params.sparse_mask_fine_q_stride + word;
+                            flash::cp_async_cg_zfill(dst, src, true);
+                        }
+                        // don't need zero fill, we will never read these bits
                     }
-                    // don't need zero fill, we will never read these bits
+                    cute::cp_async_fence();
                 }
-                cute::cp_async_fence();
             }
         };
 
