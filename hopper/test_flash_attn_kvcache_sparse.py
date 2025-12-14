@@ -879,8 +879,8 @@ def _run_decode_test_helper(
     return check_and_print_results(out_fa3, out_ref, test_name)
 
 
-@pytest.mark.parametrize("batch_size", [1, 4, 8])
-@pytest.mark.parametrize("cache_seqlen", [128, 256, 512])
+@pytest.mark.parametrize("batch_size", [1, 4, 8, 16])
+@pytest.mark.parametrize("cache_seqlen", [128, 256, 512, 1024, 2048])
 def test_decode_all_selected_mask(batch_size, cache_seqlen):
     """
     Test decode with ALL K tokens selected (equivalent to dense attention).
@@ -1498,7 +1498,7 @@ def main():
     print(f"\n{'='*60}")
     print(f"Test {test_count}: All Selected Mask (Dense Attention)")
     print("=" * 60)
-    passed = test_decode_all_selected_mask(batch_size=4, cache_seqlen=256)
+    passed = test_decode_all_selected_mask(batch_size=4, cache_seqlen=1024)
     all_passed = all_passed and passed
     
     # Test 7: No selected mask
