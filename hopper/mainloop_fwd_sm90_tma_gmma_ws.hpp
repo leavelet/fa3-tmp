@@ -884,9 +884,11 @@ struct CollectiveMainloopFwdSm90 {
                     if (q_idx_local < seqlen_info.seqlen_q) {
                         // Add offset_q to convert local index to global index in sparse_mask_fine
                         int64_t const* src = base_ptr + (seqlen_info.offset_q + q_idx_local) * params.sparse_mask_fine_q_stride + word;
-                        cute::cp_async_zfill<8>(dst, src);
+                        flash::cp_async_cg_zfill(dst, src, true);
+                    } else {
+                        // Out of bounds - fill with zeros
+                        flash::cp_async_cg_zfill(dst, src, false);
                     }
-                    // out bound values will not be used
                 }
                 cute::cp_async_fence();
             }
@@ -1019,7 +1021,7 @@ struct CollectiveMainloopFwdSm90 {
                 } else {
                     load_Mask(n_block, smem_pipe_write.index(), should_load_KV);
                     // Need to sync here to make sure mask is loaded before K load
-                    cute::cp_async_wait<0>();
+                    flash::cp_async_wait<0>();
                     cutlass::arch::NamedBarrier::sync(
                         NumProducerThreads,
                         static_cast<uint32_t>(FwdNamedBarriers::MaskProducerSync) /*id*/
