@@ -1421,7 +1421,7 @@ struct CollectiveMainloopFwdSm90 {
             scoremod_premask_fn(tSrS);
             // Apply mask: use sparse_mask when Has_sparse_mask, otherwise use regular causal/local mask
             if constexpr (Has_sparse_mask) {
-                int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data().get();
                 sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
             } else {
                 mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
@@ -1489,7 +1489,7 @@ struct CollectiveMainloopFwdSm90 {
             // Coarse-grained skip: must be in sync with load function
             if constexpr (Has_sparse_mask) {
                 auto sparse_mask_fn = [&](auto& tSrS, int n_block) {
-                    int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                    int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data().get();
                     sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
                 };
                 #pragma unroll 1
@@ -1618,7 +1618,7 @@ struct CollectiveMainloopFwdSm90 {
             // First iteration mask function: use sparse_mask when Has_sparse_mask
             auto first_iter_mask_fn = [&](auto& tSrS, int n_block) {
                 if constexpr (Has_sparse_mask) {
-                    int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                    int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data().get();
                     sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
                 } else {
                     mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
@@ -1629,7 +1629,7 @@ struct CollectiveMainloopFwdSm90 {
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) {
                     if constexpr (Has_sparse_mask) {
-                        int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data();
+                        int64_t const* mask_tile_ptr = sMask(_, _, smem_pipe_read.index()).data().get();
                         sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_tile_ptr);
                     } else {
                         mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
