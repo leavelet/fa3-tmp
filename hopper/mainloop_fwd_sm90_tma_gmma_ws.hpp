@@ -885,7 +885,7 @@ struct CollectiveMainloopFwdSm90 {
                         if (q_idx_local < seqlen_info.seqlen_q) {
                             // Add offset_q to convert local index to global index in sparse_mask_fine
                             int64_t const* src = base_ptr + (seqlen_info.offset_q + q_idx_local) * params.sparse_mask_fine_q_stride + word;
-                            flash::cp_async_cg_zfill(dst, src, true);
+                            flash::cp_async_ca_zfill(dst, src, true);
                         }
                         // don't need zero fill, we will never read these bits
                     }

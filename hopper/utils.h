@@ -241,8 +241,8 @@ void cp_async_wait() {
 
 template <typename TS, typename TD>
 CUTE_HOST_DEVICE
-void cp_async_cg_zfill(TD* smem_ptr, TS const* gmem_ptr, bool pred) {
-    SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<TS, TD>::copy(*gmem_ptr, *smem_ptr, pred);
+void cp_async_ca_zfill(TD* smem_ptr, TS const* gmem_ptr, bool pred) {
+    SM80_CP_ASYNC_CACHEALWAYS_ZFILL<TS, TD>::copy(*gmem_ptr, *smem_ptr, pred);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
