@@ -732,7 +732,7 @@ struct CollectiveMainloopFwdSm90 {
         }();
         Tensor sQv = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_qv.data()), SmemLayoutQv{});
         // Only used if HasSparseMask
-        Tensor sMask = [&] {
+        auto sMask = [&] {
             if constexpr (Has_sparse_mask) {
                 return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_mask.data()),
                                     make_layout(make_shape(Int<kBlockM>{}, Int<kNumInt64PerBlock>{}, Int<kStages>{}),
@@ -1223,7 +1223,7 @@ struct CollectiveMainloopFwdSm90 {
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
         Tensor sV = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutVtMma{});
-        Tensor sMask = [&] {
+        auto sMask = [&] {
             if constexpr (Has_sparse_mask) {
                 return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_mask.data()),
                                 SmemLayoutMask{});
