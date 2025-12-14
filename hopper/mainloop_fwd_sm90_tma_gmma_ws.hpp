@@ -297,7 +297,7 @@ struct CollectiveMainloopFwdSm90 {
     using TMA_Qv = std::conditional_t<HasQv, TMA_Qv_, std::nullptr_t>;
 
     // if Use_TMA_KV && !PackGQA && Has_sparse_mask, mask will be loaded by TMA, add to TmaTransactionBytesK
-    static constexpr bool Use_TMA_SparseMask = Use_TMA_KV && !PackGQA && Has_sparse_mask;
+    static constexpr bool Use_TMA_SparseMask = Use_TMA_KV && Has_sparse_mask;
     using SmemMask_t = std::conditional_t<
         Has_sparse_mask,
         cute::array_aligned<int64_t, kBlockM * kNumInt64PerBlock * kStages, 128>,
@@ -855,10 +855,16 @@ struct CollectiveMainloopFwdSm90 {
                     if (should_load_KV) {
                         // Use domain_offset to correctly handle offset_q (same pattern as Q/K loading)
                         Tensor mMask_full = params.tma_load_mask.get_tma_tensor(params.shape_Mask);
+                        
+                        int m_block_mask = m_block;
+                        if constexpr (PackGQA) {
+                            m_block_mask = params.qhead_per_khead_divmod.divide(m_block * kBlockM) / kBlockM;
+                        }
+
                         Tensor gMask = local_tile(
                             domain_offset(make_coord(seqlen_info.offset_q, _0{}), mMask_full),
                             Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
-                            make_coord(m_block, n_block));
+                            make_coord(m_block_mask, n_block));
                         
                         auto block_tma_mask = params.tma_load_mask.get_slice(_0{});
                         copy(params.tma_load_mask.with(*pipeline_k.producer_get_barrier(smem_pipe_write), 
@@ -1019,17 +1025,7 @@ struct CollectiveMainloopFwdSm90 {
                         load_K(n_block, smem_pipe_write, need_seqlenk_masking_type /*Seqlenk_mask*/);
                     }
                 } else {
-                    load_Mask(n_block, smem_pipe_write.index(), should_load_KV);
-                    // Need to sync here to make sure mask is loaded before K load
-                    flash::cp_async_wait<0>();
-                    cutlass::arch::NamedBarrier::sync(
-                        NumProducerThreads,
-                        static_cast<uint32_t>(FwdNamedBarriers::MaskProducerSync) /*id*/
-                    );
-                    // trigger K load
-                    if (should_load_KV) {
-                        load_K(n_block, smem_pipe_write, need_seqlenk_masking_type/*Seqlenk_mask*/);
-                    }
+                    static_assert(!PagedKVNonTMA, "PagedKVNonTMA with TMA K load and non-TMA mask load is not supported");
                 }
             } else { // non-TMA K load
                 if (should_load_KV) {

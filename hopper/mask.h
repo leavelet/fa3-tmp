@@ -270,7 +270,7 @@ struct SparseMask {
                     is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
                 }
                 if (is_valid) {
-                    is_valid = is_token_valid_in_block(mask_tile_ptr, local_row, token_in_block);
+                    is_valid = is_token_valid_in_block(mask_tile_ptr, row_idx_logical % kBlockM, token_in_block);
                 }
                 if (!is_valid) {
                     tSrS_rowcol(m, n) = -INFINITY;
