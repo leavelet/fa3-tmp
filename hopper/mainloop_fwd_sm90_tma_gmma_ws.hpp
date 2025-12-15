@@ -285,6 +285,7 @@ struct CollectiveMainloopFwdSm90 {
     using MainloopPipelineK = std::conditional_t<Use_TMA_KV, PipelineTmaAsync, typename cutlass::PipelineAsync<kStages>>;
     using MainloopPipelineV = std::conditional_t<!Transpose_V && Use_TMA_KV, PipelineTmaAsync, typename cutlass::PipelineAsync<kStages>>;
     using MainloopPipelineVt = std::conditional_t<Use_TMA_KV, PipelineTmaAsync, typename cutlass::PipelineAsync<kStages>>;
+    using MainloopPipelineMask = cutlass::PipelineAsync<kStages>;
     // We always use TMA for K_new and V_new
     using MainloopPipelineKVNew = PipelineTmaAsync;
     using PipelineState = cutlass::PipelineState<kStages>;
@@ -303,6 +304,7 @@ struct CollectiveMainloopFwdSm90 {
     using SmemP_t = std::conditional_t<MmaPV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutP>, SmemAlignmentP>>;
     using SmemScale_t = std::conditional_t<!LargeHeadDimV, cute::array<float, 0>, cute::array_aligned<float, cute::cosize_v<SmemLayoutScale>, 128>>;
     using SmemQv_t = std::conditional_t<!HasQv, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutQv>, SmemAlignmentQv>>;
+    using SmemMask_t = std::conditional_t<!Has_sparse_mask, cute::array<int64_t, 0>, cute::array_aligned<int64_t, kStages * kBlockM * kNumInt64PerBlock, 128>>;
     // Sometimes even with SmemP_t = cute::array<Element, 0>, putting it in the TensorStorage struct causes
     // smem size to go from 227KB to 228KB and we get "invalid argument".
 
@@ -311,6 +313,7 @@ struct CollectiveMainloopFwdSm90 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
+        SmemMask_t smem_mask;
     };
 
     struct TensorStorageWithPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
@@ -319,6 +322,7 @@ struct CollectiveMainloopFwdSm90 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
         SmemP_t smem_p;
+        SmemMask_t smem_mask;
     };
     struct TensorStorageWithPScaleNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
@@ -327,6 +331,7 @@ struct CollectiveMainloopFwdSm90 {
         SmemQv_t smem_qv;
         SmemP_t smem_p;
         SmemScale_t smem_scale;
+        SmemMask_t smem_mask;
     };
 
     using TensorStorageNoTranspose = std::conditional_t<
@@ -345,6 +350,7 @@ struct CollectiveMainloopFwdSm90 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
         SmemScale_t smem_scale;
+        SmemMask_t smem_mask;
     };
 
     using TensorStorage = std::conditional_t<!Transpose_V, TensorStorageNoTranspose, TensorStorageTransposeV>;
@@ -614,6 +620,7 @@ struct CollectiveMainloopFwdSm90 {
          MainloopPipelineK pipeline_k,
          MainloopPipelineV pipeline_v,
          MainloopPipelineVt pipeline_vt,
+         MainloopPipelineMask pipeline_mask,
          PipelineState& smem_pipe_write,
          SharedStorage &shared_storage,
          SchedulerPrefetch const& scheduler_prefetch,
@@ -778,6 +785,39 @@ struct CollectiveMainloopFwdSm90 {
             }
         }
 
+        auto load_Mask = [&] (int const m_block, int const n_block, auto const& smem_pipe_write) {
+            if constexpr (!Has_sparse_mask) {
+                return;
+            } else {
+                pipeline_mask.producer_acquire(smem_pipe_write);
+                int64_t* stage_smem_base = shared_storage.tensors.mainloop.smem_mask.data() + smem_pipe_write.index() * (kBlockM * kNumInt64PerBlock);
+                // Producer load
+                for (int i = thread_idx; i < kBlockM * kNumInt64PerBlock; i += NumProducerThreads) {
+                    int const row_phys = i / kNumInt64PerBlock;
+                    int const word_idx = i % kNumInt64PerBlock;
+
+                    int row_logic = row_phys;
+                    if constexpr (PackGQA) {
+                        row_logic = params.qhead_per_khead_divmod.divide(m_block * kBlockM + row_phys);
+                    } else {
+                        row_logic = m_block * kBlockM + row_phys;
+                    }
+
+                    bool valid = row_logic < seqlen_info.seqlen_q;
+                    
+                    int64_t const global_q_idx = seqlen_info.offset_q + row_logic;
+                    int64_t const* src = params.sparse_mask_fine + 
+                                        global_q_idx * params.sparse_mask_fine_q_stride + 
+                                        n_block * params.sparse_mask_fine_k_stride + 
+                                        word_idx;
+                    
+                    flash::cp_async_ca_zfill(stage_smem_base + i, src, valid);
+                }
+                flash::cp_async_fence();
+                pipeline_mask.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
+            }
+        }
+
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             pipeline_k.producer_acquire(smem_pipe_write);
             if constexpr (!PagedKVNonTMA) {
@@ -883,6 +923,10 @@ struct CollectiveMainloopFwdSm90 {
             // if (thread_idx == 0) { printf("Producer: main load, after load K, index = %d\n", smem_pipe_write.index());}
         }
 
+        if constexpr (Has_sparse_mask) {
+            load_Mask(m_block, n_block, smem_pipe_write);
+        }
+
         if constexpr (Use_TMA_Q) {
             // Wait for the MMA warpgroups to signal that smem_q is ready
             if (SingleProducerWarp || warp_idx_in_warpgroup == 0) {
@@ -957,6 +1001,9 @@ struct CollectiveMainloopFwdSm90 {
                     }
                 }
             }
+            if constexpr (Has_sparse_mask) {
+                load_Mask(m_block, n_block, smem_pipe_write);
+            }
             n_block_prev = n_block;
             if constexpr (Transpose_V) { copy_Vt_to_V(smem_pipe_write_v); }
         }
@@ -972,7 +1019,7 @@ struct CollectiveMainloopFwdSm90 {
 
     template <typename SharedStorage>
     CUTLASS_DEVICE void
-    load_tail(MainloopPipelineK pipeline_k, MainloopPipelineV pipeline_v, MainloopPipelineVt pipeline_vt,
+    load_tail(MainloopPipelineK pipeline_k, MainloopPipelineV pipeline_v, MainloopPipelineVt pipeline_vt, MainloopPipelineMask pipeline_mask,
               PipelineState& smem_pipe_write, SharedStorage &shared_storage, int const work_idx) {
         // If we don't wait for barrier_O here, when using Cluster, CTA0 might exit early and CTA1 will
         // try to arrive on barrier_O of CTA0, causing "unspecified launch failure".
@@ -987,6 +1034,7 @@ struct CollectiveMainloopFwdSm90 {
             */
             pipeline_k.producer_tail(smem_pipe_write);
             pipeline_v.producer_tail(smem_pipe_write);
+            if constexpr (Has_sparse_mask) {pipeline_mask.producer_tail(smem_pipe_write);}
             if constexpr (Transpose_V) { pipeline_vt.producer_tail(smem_pipe_write); }
         }
     }
@@ -1035,6 +1083,7 @@ struct CollectiveMainloopFwdSm90 {
     mma(Params const& params,
         MainloopPipelineK pipeline_k,
         MainloopPipelineV pipeline_v,
+        MainloopPipelineMask pipeline_mask,
         PipelineState& smem_pipe_read,
         FrgTensorO& tOrO,
         Softmax& softmax,
@@ -1148,11 +1197,9 @@ struct CollectiveMainloopFwdSm90 {
         // Note: When Has_sparse_mask is true, we don't need causal mask since NSA indexer already ensures causality
         [[maybe_unused]] flash::SparseMask<kBlockM, kBlockN, PackGQA, TiledMmaQK> sparse_mask(
             thread_idx, seqlen_q, seqlen_k,
-            params.sparse_mask_fine, params.sparse_mask_coarse, params.cu_m_blocks_q,
+            params.sparse_mask_coarse, params.cu_m_blocks_q,
             params.sparse_mask_max_k_blocks,
-            params.sparse_mask_fine_q_stride, params.sparse_mask_fine_k_stride,
-            params.sparse_mask_coarse_qtile_stride,
-            params.qhead_per_khead_divmod
+            params.sparse_mask_coarse_qtile_stride
         );
 
         float softcap_val = params.softcap_val;
@@ -1255,7 +1302,11 @@ struct CollectiveMainloopFwdSm90 {
             scoremod_premask_fn(tSrS);
             // Apply mask: use sparse_mask when Has_sparse_mask, otherwise use regular causal/local mask
             if constexpr (Has_sparse_mask) {
-                sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                consumer_wait(pipeline_mask, smem_pipe_read);
+                int64_t const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
+                              smem_pipe_read.index() * (kBlockM * kNumInt64PerBlock);
+                sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
+                pipeline_mask.consumer_release(smem_pipe_read);
             } else {
                 mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
             }
@@ -1284,6 +1335,11 @@ struct CollectiveMainloopFwdSm90 {
                 ++smem_pipe_read;
                 Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
                 if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_k, smem_pipe_read); }
+                if constexpr (Has_sparse_mask) {
+                    if (!UseSchedulerBarrier || warp_group_idx == 0) {
+                        consumer_wait(pipeline_mask, smem_pipe_read);
+                    }
+                }
                 warp_scheduler_barrier_sync();
                 flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
                 if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
@@ -1302,6 +1358,9 @@ struct CollectiveMainloopFwdSm90 {
                 }
                 scoremod_premask_fn(tSrS);
                 mask_fn(tSrS, n_block);
+                if constexpr (Has_sparse_mask) {
+                    pipeline_mask.consumer_release(smem_pipe_read); // release mask
+                }
                 cute::copy(softmax.template max_get_scale</*Is_first=*/false, Check_inf>(tSrS), scores_scale);
                 if constexpr (LargeHeadDimV) { store_scales(scores_scale, smem_pipe_read_v.index()); }
                 softmax.template online_softmax</*Is_first=*/false, Check_inf>(tSrS);
@@ -1322,7 +1381,9 @@ struct CollectiveMainloopFwdSm90 {
             // Coarse-grained skip: must be in sync with load function
             if constexpr (Has_sparse_mask) {
                 auto sparse_mask_fn = [&](auto& tSrS, int n_block) {
-                    sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                    int64_t const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
+                              smem_pipe_read.index() * (kBlockM * kNumInt64PerBlock);
+                    sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
                 };
                 #pragma unroll 1
                 for (; n_block >= n_block_min; --n_block) {
@@ -1422,7 +1483,13 @@ struct CollectiveMainloopFwdSm90 {
                     warpgroup_wait<0>();
                 }
                 scoremod_premask_fn(tSrS);
+                if constexpr (Has_sparse_mask) {
+                    consumer_wait(pipeline_mask, smem_pipe_read);
+                }
                 mask_fn(tSrS, n_block);
+                if constexpr (Has_sparse_mask) {
+                    pipeline_mask.consumer_release(smem_pipe_read); // release mask
+                }
                 Tensor scores_scale = softmax.template max_get_scale</*Is_first=*/Is_first_iter, Check_inf>(tSrS);
                 if constexpr (LargeHeadDimV && !Is_first_iter) { store_scales(scores_scale, smem_pipe_read_prev.index()); }
                 softmax.template online_softmax</*Is_first=*/Is_first_iter, Check_inf>(tSrS);
@@ -1450,7 +1517,9 @@ struct CollectiveMainloopFwdSm90 {
             // First iteration mask function: use sparse_mask when Has_sparse_mask
             auto first_iter_mask_fn = [&](auto& tSrS, int n_block) {
                 if constexpr (Has_sparse_mask) {
-                    sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                    int64_t const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
+                              smem_pipe_read.index() * (kBlockM * kNumInt64PerBlock);
+                    sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
                 } else {
                     mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
                 }
@@ -1460,7 +1529,9 @@ struct CollectiveMainloopFwdSm90 {
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) {
                     if constexpr (Has_sparse_mask) {
-                        sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, seqlen_info.offset_q);
+                        int64_t const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
+                              smem_pipe_read.index() * (kBlockM * kNumInt64PerBlock);
+                        sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
                     } else {
                         mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
                     }
