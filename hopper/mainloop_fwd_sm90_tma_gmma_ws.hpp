@@ -793,7 +793,7 @@ struct CollectiveMainloopFwdSm90 {
                 pipeline_mask.producer_acquire(smem_pipe_write);
                 int64_t* stage_smem_base = shared_storage.tensors.mainloop.smem_mask.data() + smem_pipe_write.index() * (kBlockM * kNumInt64PerBlock);
 
-                int const lane_idx = cutlass::canonical_warp_group_thread_idx();
+                int const lane_idx = threadIdx.x % cutlass::NumThreadsPerWarpGroup;
                 // Producer load
                 for (int i = lane_idx; i < kBlockM * kNumInt64PerBlock; i += cutlass::NumThreadsPerWarpGroup) {
                     int const row_phys = i / kNumInt64PerBlock;
