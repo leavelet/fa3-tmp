@@ -794,25 +794,23 @@ struct CollectiveMainloopFwdSm90 {
                 int64_t* stage_smem_base = shared_storage.tensors.mainloop.smem_mask.data() + smem_pipe_write.index() * (kBlockM * kNumInt64PerBlock);
 
                 int const lane_idx = threadIdx.x % cutlass::NumThreadsPerWarpGroup;
+                constexpr int total_elems = kBlockM * kNumInt64PerBlock;
+                int64_t const* src_base_k = params.sparse_mask_fine + n_block * params.sparse_mask_fine_k_stride;
                 // Producer load
                 for (int i = lane_idx; i < kBlockM * kNumInt64PerBlock; i += cutlass::NumThreadsPerWarpGroup) {
                     int const row_phys = i / kNumInt64PerBlock;
                     int const word_idx = i % kNumInt64PerBlock;
 
-                    int row_logic = row_phys;
+                    int row_logic = m_block * kBlockM + row_phys;
                     if constexpr (PackGQA) {
                         row_logic = params.qhead_per_khead_divmod.divide(m_block * kBlockM + row_phys);
-                    } else {
-                        row_logic = m_block * kBlockM + row_phys;
                     }
 
                     bool valid = row_logic < seqlen_info.seqlen_q;
                     
-                    int64_t const global_q_idx = seqlen_info.offset_q + row_logic;
-                    int64_t const* src = params.sparse_mask_fine + 
-                                        global_q_idx * params.sparse_mask_fine_q_stride + 
-                                        n_block * params.sparse_mask_fine_k_stride + 
-                                        word_idx;
+                    int64_t const* src = src_base_k + 
+                                 (seqlen_info.offset_q + row_logic) * params.sparse_mask_fine_q_stride + 
+                                 word_idx;
                     
                     flash::cp_async_ca_zfill(stage_smem_base + i, src, valid);
                 }
