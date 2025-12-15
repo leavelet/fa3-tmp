@@ -239,7 +239,7 @@ public:
             ? MainloopPipelineMask::ThreadCategory::Producer
             : MainloopPipelineMask::ThreadCategory::Consumer;
         pipeline_params_mask.consumer_arv_count = !LargeHeadDimV ? NumMmaThreads : cutlass::NumThreadsPerWarpGroup;
-        pipeline_params_mask.producer_arv_count = NumProducerThreads;
+        pipeline_params_mask.producer_arv_count = cutlass::NumThreadsPerWarpGroup;
 
         static_assert(is_same_v<PipelineParamsK, PipelineParamsVt>);
         PipelineParamsVt pipeline_params_vt = pipeline_params_k;
