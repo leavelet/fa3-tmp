@@ -816,7 +816,7 @@ struct CollectiveMainloopFwdSm90 {
                 flash::cp_async_fence();
                 pipeline_mask.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
             }
-        }
+        };
 
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             pipeline_k.producer_acquire(smem_pipe_write);
