@@ -710,7 +710,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         std::optional<bool> pack_gqa_,
         int64_t sm_margin,
         // Sparse mask for Masked MHA (topk-based sparse attention)
-        std::optional<at::Tensor> sparse_mask_fine_,   // [total_q, max_k_blocks, num_int64_per_block] int64
+        std::optional<at::Tensor> sparse_mask_fine_   // [total_q, max_k_blocks, num_int64_per_block] int64
         ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
