@@ -426,12 +426,9 @@ struct CollectiveMainloopFwdSm90 {
         int const* const seqlens_rotary = nullptr;
         // Sparse Mask for Masked MHA (topk-based sparse attention)
         int64_t const* sparse_mask_fine = nullptr;       // [total_q, max_k_blocks, num_int64_per_block] bitmap
-        bool const* sparse_mask_coarse = nullptr;        // [total_m_blocks, max_k_blocks] tile-level skip mask
-        int const* cu_m_blocks_q = nullptr;              // [batch + 1] cumulative Q tiles per batch
         int sparse_mask_max_k_blocks = 0;                // ceil(max_seqlen_k / kBlockN)
         int64_t sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int64_per_block
         int64_t sparse_mask_fine_k_stride = 0;           // = num_int64_per_block
-        int64_t sparse_mask_coarse_qtile_stride = 0;     // = max_k_blocks
         int total_q = 0;                                 // total number of Q positions (for TMA Mask)
     };
 
@@ -493,12 +490,9 @@ struct CollectiveMainloopFwdSm90 {
         int const *const seqlens_rotary = nullptr;
         // Sparse Mask for Masked MHA (topk-based sparse attention)
         int64_t const* sparse_mask_fine = nullptr;       // [total_q, max_k_blocks, num_int64_per_block] bitmap
-        bool const* sparse_mask_coarse = nullptr;        // [total_m_blocks, max_k_blocks] tile-level skip mask
-        int const* cu_m_blocks_q = nullptr;              // [batch + 1] cumulative Q tiles per batch
         int sparse_mask_max_k_blocks = 0;                // ceil(max_seqlen_k / kBlockN)
         int64_t sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int64_per_block
         int64_t sparse_mask_fine_k_stride = 0;           // = num_int64_per_block
-        int64_t sparse_mask_coarse_qtile_stride = 0;     // = max_k_blocks
         int total_q = 0;                                 // total number of Q positions (for TMA Mask)
     };
 
@@ -634,10 +628,9 @@ struct CollectiveMainloopFwdSm90 {
                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
                 args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary,
                 // Sparse Mask for Masked MHA
-                args.sparse_mask_fine, args.sparse_mask_coarse, args.cu_m_blocks_q,
+                args.sparse_mask_fine,
                 args.sparse_mask_max_k_blocks,
                 args.sparse_mask_fine_q_stride, args.sparse_mask_fine_k_stride,
-                args.sparse_mask_coarse_qtile_stride,
                 args.total_q};
     }
 
@@ -694,16 +687,6 @@ struct CollectiveMainloopFwdSm90 {
                 return;
             }
         }
-
-        // Coarse-grained sparse mask: check if we should skip a K-block entirely
-        // This must be in sync with the mma function's skip logic
-        [[maybe_unused]] auto should_skip_k_block = [&](int n_block) -> bool {
-            if constexpr (!Has_sparse_mask) { return false; }
-            if (params.sparse_mask_coarse == nullptr || params.cu_m_blocks_q == nullptr) { return false; }
-            if (n_block < 0 || n_block >= params.sparse_mask_max_k_blocks) { return true; }
-            int const global_q_tile_idx = params.cu_m_blocks_q[bidb] + m_block;
-            return !params.sparse_mask_coarse[global_q_tile_idx * params.sparse_mask_coarse_qtile_stride + n_block];
-        };
 
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
@@ -953,48 +936,6 @@ struct CollectiveMainloopFwdSm90 {
 
         int n_block = n_block_max - 1;
 
-        // For sparse mask: find the first valid K-block (skip invalid ones)
-        if constexpr (Has_sparse_mask) {
-            while (n_block >= n_block_min && should_skip_k_block(n_block)) {
-                --n_block;
-            }
-            if (n_block < n_block_min) {
-                // No valid K-blocks to process - need to properly handle barriers before returning
-                int warp_idx_in_warpgroup = __shfl_sync(0xffffffff, (threadIdx.x / 32) % 4, 0);
-                static constexpr bool SingleProducerWarp = NumProducerThreads == cutlass::NumThreadsPerWarp;
-                
-                if constexpr (Use_TMA_Q) {
-                    // Wait for the MMA warpgroups to signal that smem_q is ready
-                    if (SingleProducerWarp || warp_idx_in_warpgroup == 0) {
-                        cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
-                    }
-                    // Arrive at barrier_Q so mma function won't hang waiting for Q
-                    if ((SingleProducerWarp || warp_idx_in_warpgroup == 0) && cute::elect_one_sync()) {
-                        shared_storage.pipelines.barrier_Q.arrive();
-                        if constexpr (HasQv) {
-                            shared_storage.pipelines.barrier_Qv.arrive();
-                        }
-                    }
-                } else {
-                    // Non-TMA Q path
-                    cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK + NumProducerThreads, static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
-                    auto &barrier_Q = shared_storage.pipelines.barrier_Q;
-                    barrier_Q.arrive();
-                    if constexpr (HasQv) {
-                        auto &barrier_Qv = shared_storage.pipelines.barrier_Qv;
-                        barrier_Qv.arrive();
-                    }
-                }
-                
-                // Wait for barrier_O to ensure proper synchronization
-                shared_storage.pipelines.barrier_O.wait((work_idx + 1) % 2);
-                
-                scheduler_prefetch();
-                ++work_idx;
-                return;  // No valid K-blocks to process
-            }
-        }
-
         int warp_idx_in_warpgroup = __shfl_sync(0xffffffff, (threadIdx.x / 32) % 4, 0);
         // If this is true, we're guaranteed that only the first warp will execute this function
         static constexpr bool SingleProducerWarp = NumProducerThreads == cutlass::NumThreadsPerWarp;
@@ -1071,12 +1012,6 @@ struct CollectiveMainloopFwdSm90 {
         --n_block;
         #pragma unroll (!Transpose_V && Use_TMA_KV && !Has_sparse_mask ? 2 : 1)
         for (; n_block >= n_block_min; --n_block) {
-            // Coarse-grained sparse mask: skip K-blocks that are not needed
-            if constexpr (Has_sparse_mask) {
-                if (should_skip_k_block(n_block)) {
-                    continue;  // Skip this K-block entirely, no TMA load
-                }
-            }
             PipelineState smem_pipe_write_v = smem_pipe_write; // copy the state, write_v is always 1 step behind
             ++smem_pipe_write;
             if (should_load_KV) {
@@ -1296,9 +1231,7 @@ struct CollectiveMainloopFwdSm90 {
         // Note: When Has_sparse_mask is true, we don't need causal mask since NSA indexer already ensures causality
         [[maybe_unused]] flash::SparseMask<kBlockM, kBlockN, PackGQA, TiledMmaQK> sparse_mask(
             thread_idx, seqlen_q, seqlen_k,
-            params.sparse_mask_coarse, params.cu_m_blocks_q,
             params.sparse_mask_max_k_blocks,
-            params.sparse_mask_coarse_qtile_stride,
             params.qhead_per_khead_divmod
         );
 
@@ -1374,21 +1307,6 @@ struct CollectiveMainloopFwdSm90 {
         }
 
         if constexpr (IntraWGOverlap) {
-            // For sparse mask: find the first valid K-block (skip invalid ones)
-            // Must match the load function's skip logic
-            if constexpr (Has_sparse_mask) {
-                while (n_block >= n_block_min && sparse_mask.should_skip_k_block(bidb, m_block, n_block)) {
-                    --n_block;
-                }
-                // If no valid K-blocks, skip the entire mma (load function already returned)
-                if (n_block < n_block_min) {
-                    // Tell producers that smem_q is ready
-                    cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
-                    ++work_idx;
-                    return true;
-                }
-            }
-
             Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
             consumer_wait(pipeline_k, smem_pipe_read);
             flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
@@ -1478,7 +1396,6 @@ struct CollectiveMainloopFwdSm90 {
 
             // When Has_sparse_mask is true, apply sparse_mask for all iterations
             // (Is_causal and Is_local are both false in this case, so we need a separate branch)
-            // Coarse-grained skip: must be in sync with load function
             if constexpr (Has_sparse_mask) {
                 auto sparse_mask_fn = [&](auto& tSrS, int n_block) {
                     int64_t const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
@@ -1487,10 +1404,6 @@ struct CollectiveMainloopFwdSm90 {
                 };
                 #pragma unroll 1
                 for (; n_block >= n_block_min; --n_block) {
-                    // Skip K-blocks that were not loaded (must match load function's logic)
-                    if (sparse_mask.should_skip_k_block(bidb, m_block, n_block)) {
-                        continue;
-                    }
                     fwd_step(n_block, sparse_mask_fn, cute::true_type{} /*check_inf*/);
                 }
             } else {
@@ -1541,22 +1454,6 @@ struct CollectiveMainloopFwdSm90 {
             ++smem_pipe_read;
 
         } else {  // No intra-WG overlap
-
-            // For sparse mask: find the first valid K-block (skip invalid ones)
-            // Must match the load function's skip logic
-            if constexpr (Has_sparse_mask) {
-                while (n_block >= n_block_min && sparse_mask.should_skip_k_block(bidb, m_block, n_block)) {
-                    --n_block;
-                }
-                // If no valid K-blocks, skip the entire mma (load function already returned)
-                if (n_block < n_block_min) {
-                    // Tell producers that smem_q is ready
-                    cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
-                    ++work_idx;
-                    return true;
-                }
-            }
-
             warp_scheduler_barrier_sync();
 
             auto fwd_step = [&](int const n_block, auto mask_fn, auto is_first_iter_type, auto check_inf_type) {
@@ -1641,10 +1538,6 @@ struct CollectiveMainloopFwdSm90 {
                     params.attention_chunk_divmod, params.qhead_per_khead_divmod);
                 #pragma unroll 1
                 for (; n_block >= n_block_min_causal_local_mask; --n_block) {
-                    // Coarse-grained skip: must match load function's skip logic
-                    if constexpr (Has_sparse_mask) {
-                        if (sparse_mask.should_skip_k_block(bidb, m_block, n_block)) { continue; }
-                    }
                     fwd_step(n_block, mask_fn, cute::false_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
                 }
             }
@@ -1654,10 +1547,6 @@ struct CollectiveMainloopFwdSm90 {
             auto no_mask_fn = [](auto& tSrS, int n_block) { };
             #pragma unroll 1
             for (; n_block >= n_block_min_before_local_mask; --n_block) {
-                // Coarse-grained skip: must match load function's skip logic
-                if constexpr (Has_sparse_mask) {
-                    if (sparse_mask.should_skip_k_block(bidb, m_block, n_block)) { continue; }
-                }
                 fwd_step(n_block, no_mask_fn, cute::false_type{} /*is_first_iter*/, cute::false_type{} /*check_inf*/);
             }
             // Separate masking iterations on the left for local attention
@@ -1665,10 +1554,6 @@ struct CollectiveMainloopFwdSm90 {
                 auto local_mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<false /*Seqlenk_mask*/, false /*Causal_mask*/, Is_local>(tSrS, m_block, n_block); };
                 #pragma unroll 1
                 for (; n_block >= n_block_min; --n_block) {
-                    // Coarse-grained skip: must match load function's skip logic
-                    if constexpr (Has_sparse_mask) {
-                        if (sparse_mask.should_skip_k_block(bidb, m_block, n_block)) { continue; }
-                    }
                     fwd_step(n_block, local_mask_fn, cute::false_type{} /*is_first_iter*/, cute::bool_constant<Is_local>{} /*check_inf*/);
                 }
             }

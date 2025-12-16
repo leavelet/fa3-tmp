@@ -169,8 +169,6 @@ void set_params_fprop(Flash_fwd_params &params,
     // Initialize sparse mask to disabled (default)
     params.use_sparse_mask = false;
     params.sparse_mask_fine = nullptr;
-    params.sparse_mask_coarse = nullptr;
-    params.cu_m_blocks_q = nullptr;
 }
 
 void set_params_dgrad(Flash_bwd_params &params,
@@ -713,8 +711,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         int64_t sm_margin,
         // Sparse mask for Masked MHA (topk-based sparse attention)
         std::optional<at::Tensor> sparse_mask_fine_,   // [total_q, max_k_blocks, num_int64_per_block] int64
-        std::optional<at::Tensor> sparse_mask_coarse_, // [total_m_blocks, max_k_blocks] bool
-        std::optional<at::Tensor> cu_m_blocks_q_       // [batch + 1] int32, Q tile cumulative count
         ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -1175,13 +1171,10 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     #endif
 
     // Handle sparse mask for Masked MHA (topk-based sparse attention)
-    if (sparse_mask_fine_.has_value() && sparse_mask_coarse_.has_value()) {
+    if (sparse_mask_fine_.has_value()) {
         auto sparse_mask_fine = sparse_mask_fine_.value();
-        auto sparse_mask_coarse = sparse_mask_coarse_.value();
-        CHECK_DEVICE(sparse_mask_fine); CHECK_DEVICE(sparse_mask_coarse);
         TORCH_CHECK(sparse_mask_fine.dtype() == torch::kInt64, "sparse_mask_fine must have dtype int64");
-        TORCH_CHECK(sparse_mask_coarse.dtype() == torch::kBool, "sparse_mask_coarse must have dtype bool");
-        CHECK_CONTIGUOUS(sparse_mask_fine); CHECK_CONTIGUOUS(sparse_mask_coarse);
+        CHECK_CONTIGUOUS(sparse_mask_fine);
         
         // sparse_mask_fine: [total_q, max_k_blocks, num_int64_per_block]
         // max_k_blocks must be padded to 16 
@@ -1189,16 +1182,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         TORCH_CHECK(sparse_mask_fine.size(0) == total_q, "sparse_mask_fine dim 0 must match total_q");
         TORCH_CHECK(sparse_mask_fine.size(1) % 16 ==0, "sparse_mask_fine dim 1 (max_k_blocks) must be padded to 16 for TMA load");
         
-        // sparse_mask_coarse: [num_q_tiles, max_k_blocks]
-        TORCH_CHECK(sparse_mask_coarse.dim() == 2, "sparse_mask_coarse must be 2D");
         params.use_sparse_mask = true;
         params.sparse_mask_fine = sparse_mask_fine.data_ptr<int64_t>();
-        params.sparse_mask_coarse = sparse_mask_coarse.data_ptr<bool>();
         params.sparse_mask_max_k_blocks = sparse_mask_fine.size(1);
         params.sparse_mask_num_int64_per_block = sparse_mask_fine.size(2);
         params.sparse_mask_fine_k_stride = sparse_mask_fine.stride(1);
         params.sparse_mask_fine_q_stride = sparse_mask_fine.stride(0);
-        params.sparse_mask_coarse_qtile_stride = sparse_mask_coarse.stride(0);
         
         // Get kBlockM and kBlockN from tile_size
         auto kBlockMN = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, 
@@ -1206,23 +1195,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         params.sparse_mask_k_block_size = std::get<1>(kBlockMN);  // kBlockN
         params.sparse_mask_q_tile_size = std::get<0>(kBlockMN);   // kBlockM
         
-        // Handle cu_m_blocks_q for coarse mask indexing in varlen mode
-        if (cu_m_blocks_q_.has_value()) {
-            auto cu_m_blocks_q = cu_m_blocks_q_.value();
-            CHECK_DEVICE(cu_m_blocks_q); CHECK_CONTIGUOUS(cu_m_blocks_q);
-            TORCH_CHECK(cu_m_blocks_q.dtype() == torch::kInt32, "cu_m_blocks_q must have dtype int32");
-            TORCH_CHECK(cu_m_blocks_q.size(0) == batch_size + 1, "cu_m_blocks_q must have shape [batch_size + 1]");
-            params.cu_m_blocks_q = cu_m_blocks_q.data_ptr<int>();
-        }
-        
         // Sparse mask constraints
         TORCH_CHECK(params.arch >= 90, "Sparse mask is only supported on SM90+ (Hopper)");
         TORCH_CHECK(is_varlen, "Sparse mask requires varlen mode (cu_seqlens_q must be provided)");
         #ifdef FLASHATTENTION_DISABLE_SPARSE_MASK
         TORCH_CHECK(false, "This flash attention build does not support sparse mask.");
         #endif
-    } else if (sparse_mask_fine_.has_value() || sparse_mask_coarse_.has_value()) {
-        TORCH_CHECK(false, "Both sparse_mask_fine and sparse_mask_coarse must be provided together");
     }
 
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
@@ -1766,9 +1744,7 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "int num_splits = 0,"
         "bool? pack_gqa = None,"
         "int sm_margin = 0,"
-        "Tensor? sparse_mask_fine = None,"
-        "Tensor? sparse_mask_coarse = None,"
-        "Tensor? cu_m_blocks_q = None) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "Tensor? sparse_mask_fine = None) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"

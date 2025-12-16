@@ -40,8 +40,6 @@ def prepare_sparse_mask_kvcache(
     
     Returns:
         fine_mask: [batch * seqlen_q, max_k_blocks, num_int64_per_block] int64
-        coarse_mask: [total_m_blocks, max_k_blocks] bool
-        cu_m_blocks_q: [batch + 1] int32, cumulative Q tile counts
     """
     device = topk_indices.device
     batch_size, seqlen_q, topk = topk_indices.shape
@@ -50,12 +48,6 @@ def prepare_sparse_mask_kvcache(
     max_cache_seqlen = cache_seqlens.max().item()
     num_int64_per_block = (k_block_size + 63) // 64
     max_k_blocks = (max_cache_seqlen + k_block_size - 1) // k_block_size
-    
-    # Calculate cu_m_blocks_q
-    m_blocks_per_batch = (seqlen_q + q_tile_size - 1) // q_tile_size
-    cu_m_blocks_q = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
-    cu_m_blocks_q[1:] = torch.arange(1, batch_size + 1, device=device) * m_blocks_per_batch
-    total_m_blocks = cu_m_blocks_q[-1].item()
     
     # Generate fine mask on CPU (single element |= is unreliable on CUDA)
     fine_mask = torch.zeros(
@@ -78,25 +70,10 @@ def prepare_sparse_mask_kvcache(
                     bit_idx = token_in_block % 64
                     fine_mask[global_q_idx, block_idx, word_idx] |= (1 << bit_idx)
     
-    # Generate coarse mask
-    coarse_mask = torch.zeros(total_m_blocks, max_k_blocks, dtype=torch.bool, device='cpu')
-    
-    for batch_idx in range(batch_size):
-        m_block_offset = cu_m_blocks_q[batch_idx].item()
-        for local_q_idx in range(seqlen_q):
-            global_q_idx = batch_idx * seqlen_q + local_q_idx
-            m_block = local_q_idx // q_tile_size
-            global_m_block = m_block_offset + m_block
-            
-            for k_block in range(max_k_blocks):
-                if fine_mask[global_q_idx, k_block].any():
-                    coarse_mask[global_m_block, k_block] = True
-    
     # Move to device
     fine_mask = fine_mask.to(device)
-    coarse_mask = coarse_mask.to(device)
     
-    return fine_mask, coarse_mask, cu_m_blocks_q
+    return fine_mask
 
 
 def reference_sparse_attention_kvcache(
@@ -539,7 +516,7 @@ def test_flash_attn_kvcache_sparse_decode(
     )
     
     # Generate sparse mask
-    fine_mask, coarse_mask, cu_m_blocks_q = prepare_sparse_mask_kvcache(
+    fine_mask = prepare_sparse_mask_kvcache(
         topk_indices, cache_seqlens, kBlockN, kBlockM
     )
     
@@ -562,9 +539,7 @@ def test_flash_attn_kvcache_sparse_decode(
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
-        sparse_mask_fine=fine_mask,
-        sparse_mask_coarse=coarse_mask,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=fine_mask
     )
     
     # Convert output back to batch format for comparison
@@ -613,7 +588,7 @@ def test_flash_attn_kvcache_sparse_variable_cache_lens():
         batch_size, seqlen_q, cache_seqlens, topk, device=device
     )
     
-    fine_mask, coarse_mask, cu_m_blocks_q = prepare_sparse_mask_kvcache(
+    fine_mask = prepare_sparse_mask_kvcache(
         topk_indices, cache_seqlens, kBlockN, kBlockM
     )
     
@@ -630,9 +605,7 @@ def test_flash_attn_kvcache_sparse_variable_cache_lens():
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
-        sparse_mask_fine=fine_mask,
-        sparse_mask_coarse=coarse_mask,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=fine_mask
     )
     
     # Convert output back to batch format for comparison
@@ -697,7 +670,7 @@ def test_flash_attn_kvcache_sparse_mla(batch_size, seqlen_q, cache_seqlen, topk)
     )
     
     # Generate sparse mask
-    fine_mask, coarse_mask, cu_m_blocks_q = prepare_sparse_mask_kvcache(
+    fine_mask= prepare_sparse_mask_kvcache(
         topk_indices, cache_seqlens, kBlockN, kBlockM
     )
     
@@ -720,9 +693,7 @@ def test_flash_attn_kvcache_sparse_mla(batch_size, seqlen_q, cache_seqlen, topk)
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
-        sparse_mask_fine=fine_mask,
-        sparse_mask_coarse=coarse_mask,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=fine_mask
     )
     
     # Convert output back to batch format for comparison
@@ -781,7 +752,7 @@ def test_flash_attn_kvcache_sparse_prefill(
     )
     
     # Generate sparse mask
-    fine_mask, coarse_mask, cu_m_blocks_q = prepare_sparse_mask_kvcache(
+    fine_mask = prepare_sparse_mask_kvcache(
         topk_indices, cache_seqlens, kBlockN, kBlockM
     )
     
@@ -804,9 +775,7 @@ def test_flash_attn_kvcache_sparse_prefill(
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
-        sparse_mask_fine=fine_mask,
-        sparse_mask_coarse=coarse_mask,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=fine_mask
     )
     
     # Convert output back to batch format for comparison
@@ -854,7 +823,7 @@ def _run_decode_test_helper(
     k_cache = torch.randn(batch_size, max_cache_seqlen, nheads_kv, headdim, dtype=dtype, device=device)
     v_cache = torch.randn(batch_size, max_cache_seqlen, nheads_kv, headdim_v, dtype=dtype, device=device)
     
-    fine_mask, coarse_mask, cu_m_blocks_q = prepare_sparse_mask_kvcache(
+    fine_mask = prepare_sparse_mask_kvcache(
         topk_indices, cache_seqlens, kBlockN, kBlockM
     )
     
@@ -869,9 +838,7 @@ def _run_decode_test_helper(
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
-        sparse_mask_fine=fine_mask,
-        sparse_mask_coarse=coarse_mask,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=fine_mask
     )
     
     out_fa3 = out_fa3.reshape(batch_size, seqlen_q, nheads, headdim_v)
@@ -940,7 +907,7 @@ def test_decode_no_selected_mask(batch_size, cache_seqlen):
     k_cache = torch.randn(batch_size, cache_seqlen, nheads_kv, headdim, dtype=dtype, device=device)
     v_cache = torch.randn(batch_size, cache_seqlen, nheads_kv, headdim_v, dtype=dtype, device=device)
     
-    fine_mask, coarse_mask, cu_m_blocks_q = prepare_sparse_mask_kvcache(
+    fine_mask= prepare_sparse_mask_kvcache(
         topk_indices, cache_seqlens, kBlockN, kBlockM
     )
     
@@ -955,9 +922,7 @@ def test_decode_no_selected_mask(batch_size, cache_seqlen):
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
-        sparse_mask_fine=fine_mask,
-        sparse_mask_coarse=coarse_mask,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=fine_mask
     )
     out_fa3 = out_fa3.reshape(batch_size, seqlen_q, nheads, headdim_v)
     

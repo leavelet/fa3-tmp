@@ -170,37 +170,20 @@ struct SparseMask {
 
     int const thread_idx;
     int const seqlen_q, seqlen_k;
-    bool const* coarse_mask_ptr;            // [total_m_blocks, max_k_blocks]
-    int const* cu_m_blocks_q;               // [batch + 1] cumulative Q tiles per batch
     int const max_k_blocks;
-    int const coarse_qtile_stride;          // = max_k_blocks
     cutlass::FastDivmod const qhead_per_khead_divmod;
 
     CUTLASS_DEVICE
     SparseMask(const int thread_idx, const int seqlen_q, const int seqlen_k,
-               bool const* coarse_mask_ptr,
-               int const* cu_m_blocks_q,
                int const max_k_blocks,
-               int const coarse_qtile_stride,
                cutlass::FastDivmod const qhead_per_khead_divmod
             )
         : thread_idx(thread_idx)
         , seqlen_q(seqlen_q)
         , seqlen_k(seqlen_k)
-        , coarse_mask_ptr(coarse_mask_ptr)
-        , cu_m_blocks_q(cu_m_blocks_q)
         , max_k_blocks(max_k_blocks)
-        , coarse_qtile_stride(coarse_qtile_stride)
         , qhead_per_khead_divmod(qhead_per_khead_divmod)
     {
-    }
-
-    CUTLASS_DEVICE
-    bool should_skip_k_block(int const bidb, int const m_block, int const k_block_idx) const {
-        if (coarse_mask_ptr == nullptr || cu_m_blocks_q == nullptr) { return false; }
-        if (k_block_idx >= max_k_blocks) { return true; }
-        int const global_q_tile_idx = cu_m_blocks_q[bidb] + m_block;
-        return !coarse_mask_ptr[global_q_tile_idx * coarse_qtile_stride + k_block_idx];
     }
 
     // smem_mask_ptr -> current smem in stage

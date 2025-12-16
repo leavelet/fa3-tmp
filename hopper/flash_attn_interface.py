@@ -79,8 +79,6 @@ def _flash_attn_forward(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     sparse_mask_fine: Optional[torch.Tensor] = None,
-    sparse_mask_coarse: Optional[torch.Tensor] = None,
-    cu_m_blocks_q: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
@@ -95,8 +93,6 @@ def _flash_attn_forward(
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
     # Make sparse masks contiguous if provided
     sparse_mask_fine = maybe_contiguous(sparse_mask_fine)
-    sparse_mask_coarse = maybe_contiguous(sparse_mask_coarse)
-    cu_m_blocks_q = maybe_contiguous(cu_m_blocks_q)
     out, softmax_lse, out_accum, softmax_lse_accum = flash_attn_3_cuda.fwd(
         q,
         k,
@@ -132,9 +128,7 @@ def _flash_attn_forward(
         num_splits,
         pack_gqa,
         sm_margin,
-        sparse_mask_fine,
-        sparse_mask_coarse,
-        cu_m_blocks_q,
+        sparse_mask_fine
     )
 
     if out_accum is None:
@@ -183,8 +177,6 @@ def _flash_attn_forward_fake(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     sparse_mask_fine: Optional[torch.Tensor] = None,
-    sparse_mask_coarse: Optional[torch.Tensor] = None,
-    cu_m_blocks_q: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
@@ -943,8 +935,6 @@ def flash_attn_varlen_func_sparse(
     max_seqlen_q,
     max_seqlen_k,
     sparse_mask_fine,
-    sparse_mask_coarse,
-    cu_m_blocks_q: Optional[torch.Tensor] = None,
     seqused_q=None,
     seqused_k=None,
     softmax_scale=None,
@@ -975,13 +965,6 @@ def flash_attn_varlen_func_sparse(
         sparse_mask_fine: (total_q, max_k_blocks, num_int64_per_block), int64.
             Fine-grained bitmap mask. Each bit indicates whether the corresponding
             K token should be attended to. Use get_tile_size() to determine kBlockN.
-        sparse_mask_coarse: (total_m_blocks, max_k_blocks), bool.
-            Coarse-grained tile-level mask. True = load and compute this K-block,
-            False = skip entirely. Use get_tile_size() to determine kBlockM.
-        cu_m_blocks_q: (batch + 1,), int32. Optional. Cumulative Q tile counts per batch.
-            Used to index into sparse_mask_coarse for varlen mode.
-            cu_m_blocks_q[b] = sum(ceil(seqlen_q[b'] / kBlockM) for b' < b)
-            If not provided, assumed to be non-varlen (single batch).
         seqused_q: (batch,), int32. Optional. Actual sequence lengths for queries.
         seqused_k: (batch,), int32. Optional. Actual sequence lengths for keys.
         softmax_scale: float. Default to 1 / sqrt(headdim).
@@ -1034,9 +1017,7 @@ def flash_attn_varlen_func_sparse(
         num_splits=num_splits,
         pack_gqa=pack_gqa,
         sm_margin=sm_margin,
-        sparse_mask_fine=sparse_mask_fine,
-        sparse_mask_coarse=sparse_mask_coarse,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=sparse_mask_fine
     )
     
     return (out, softmax_lse) if return_softmax_lse else out
@@ -1078,9 +1059,7 @@ def flash_attn_with_kvcache(
     sm_margin=0,     # Can be tuned if some SMs are used for communication
     return_softmax_lse=False,
     # Sparse mask parameters for MLA
-    sparse_mask_fine: Optional[torch.Tensor] = None,
-    sparse_mask_coarse: Optional[torch.Tensor] = None,
-    cu_m_blocks_q: Optional[torch.Tensor] = None,
+    sparse_mask_fine: Optional[torch.Tensor] = None
 ):
     """
     If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
@@ -1211,9 +1190,7 @@ def flash_attn_with_kvcache(
         num_splits=num_splits,
         pack_gqa=pack_gqa,
         sm_margin=sm_margin,
-        sparse_mask_fine=sparse_mask_fine,
-        sparse_mask_coarse=sparse_mask_coarse,
-        cu_m_blocks_q=cu_m_blocks_q,
+        sparse_mask_fine=sparse_mask_fine
     )
     # return (out, softmax_lse) if return_softmax_lse else out
     return (out, softmax_lse, *rest) if return_softmax_lse else out
@@ -1232,7 +1209,7 @@ def get_tile_size(
     Query the tile size (kBlockM, kBlockN) that FlashAttention will use for the given configuration.
     
     This is essential for generating correctly shaped sparse masks for flash_attn_varlen_func_sparse.
-    The mask shapes depend on kBlockM (for coarse Q-tile granularity) and kBlockN (for K-block 
+    The mask shapes depend on kBlockM and kBlockN (for K-block 
     granularity and bitmap alignment).
     
     Arguments:

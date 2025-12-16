@@ -37,8 +37,6 @@ def prepare_mask(
     Returns:
         fine_mask: [total_q, max_k_blocks, num_int64_per_block] int64
             Bitmap for each Q token, where each bit corresponds to a K token
-        coarse_mask: [num_q_tiles, max_k_blocks] bool
-            Coarse-grained mask at the Q tile level
     """
     device = topk_indices.device
 
@@ -70,25 +68,7 @@ def prepare_mask(
                 # Use OR operation to set bit (works correctly on CPU)
                 fine_mask[q_idx, block_idx, word_idx] |= (1 << bit_idx)
 
-    # Generate coarse mask (also on CPU)
-    # If any token in a Q-tile needs a specific K-block, the coarse mask is True
-    coarse_mask = torch.zeros(num_q_tiles, max_k_blocks, dtype=torch.bool, device='cpu')
-
-    # Check if the fine mask for each Q-tile has non-zero values
-    for q_tile in range(num_q_tiles):
-        q_start = q_tile * q_tile_size
-        q_end = min(q_start + q_tile_size, total_q)
-        # If the mask for any K-block within this Q-tile range is non-zero, set to True
-        tile_mask = fine_mask[q_start:q_end]  # [tile_size, max_k_blocks, num_int64_per_block]
-        # OR across all Q tokens and int64 words
-        block_has_valid = tile_mask.any(dim=0).any(dim=-1)  # [max_k_blocks]
-        coarse_mask[q_tile] = block_has_valid
-
-    # Finally move masks to GPU
-    fine_mask = fine_mask.to(device)
-    coarse_mask = coarse_mask.to(device)
-
-    return fine_mask, coarse_mask
+    return fine_mask
 
 
 def reference_sparse_attention(
@@ -249,13 +229,12 @@ def test_prepare_mask():
     )
 
     # Generate mask
-    fine_mask, coarse_mask = prepare_mask(
+    fine_mask = prepare_mask(
         topk_indices, total_q, max_seqlen_k, k_block_size, q_tile_size
     )
 
     print(f"topk_indices shape: {topk_indices.shape}")
     print(f"fine_mask shape: {fine_mask.shape}")
-    print(f"coarse_mask shape: {coarse_mask.shape}")
 
     # Verification: Check if number of bits set in fine_mask matches valid topk count
     num_valid_indices = (topk_indices >= 0).sum().item()
@@ -275,25 +254,6 @@ def test_prepare_mask():
     # because the bitmap is per-Q. If the same K is selected by multiple Qs,
     # it is set in multiple Q bitmaps. num_valid_indices counts global (q, k) pairs.
     assert num_bits_set > 0, "fine_mask should have some bits set"
-
-    # Verify coarse_mask: Check if valid K blocks are correctly marked
-    num_q_tiles = coarse_mask.shape[0]
-    for q_tile in range(num_q_tiles):
-        q_start = q_tile * q_tile_size
-        q_end = min(q_start + q_tile_size, total_q)
-
-        # Collect all k indices in this Q-tile
-        tile_k_indices = topk_indices[q_start:q_end]
-        valid_k = tile_k_indices[tile_k_indices >= 0]
-
-        if len(valid_k) > 0:
-            # Calculate involved K blocks
-            k_blocks = (valid_k // k_block_size).unique()
-
-            for block_idx in k_blocks:
-                if block_idx < coarse_mask.shape[1]:
-                    assert coarse_mask[q_tile, block_idx], \
-                        f"coarse_mask[{q_tile}, {block_idx}] should be True"
 
     print("✓ prepare_mask test passed!")
     print()
@@ -483,7 +443,7 @@ def test_sparse_attention_correctness():
 
         # Generate mask
         # Note: Use max_seqlen_k to calculate max_k_blocks (not total_k)
-        fine_mask, coarse_mask = prepare_mask(
+        fine_mask = prepare_mask(
             topk_indices, total_q, max_seqlen_k, kBlockN, kBlockM
         )
 
@@ -496,7 +456,7 @@ def test_sparse_attention_correctness():
                 q, k, v,
                 cu_seqlens_q, cu_seqlens_k,
                 max_seqlen_q, max_seqlen_k,
-                fine_mask, coarse_mask,
+                fine_mask
             )
 
         # Timing FA3 sparse attention with CUDA events
@@ -511,7 +471,7 @@ def test_sparse_attention_correctness():
                 q, k, v,
                 cu_seqlens_q, cu_seqlens_k,
                 max_seqlen_q, max_seqlen_k,
-                fine_mask, coarse_mask,
+                fine_mask
             )
         end_event.record()
         torch.cuda.synchronize()
@@ -604,12 +564,11 @@ def test_edge_cases():
     total_q, total_k, topk = 64, 128, 32
     topk_indices = torch.full((total_q, topk), -1, dtype=torch.int32, device=device)
 
-    fine_mask, coarse_mask = prepare_mask(
+    fine_mask = prepare_mask(
         topk_indices, total_q, total_k, k_block_size, q_tile_size
     )
 
     assert fine_mask.sum() == 0, "fine_mask should be all 0"
-    assert coarse_mask.sum() == 0, "coarse_mask should be all False"
     print("  ✓ All -1 test passed")
 
     # Case 2: Single Q token
@@ -697,11 +656,10 @@ def test_all_valid_mask():
     print(f"topk_indices shape: {topk_indices.shape}")  # [seq_q, seq_k]
 
     # Generate mask (all 1s)
-    fine_mask, coarse_mask = prepare_mask(
+    fine_mask = prepare_mask(
         topk_indices, seq_q, seq_k, kBlockN, kBlockM
     )
     print(f"fine_mask shape: {fine_mask.shape}")
-    print(f"coarse_mask shape: {coarse_mask.shape}")
 
     # Verify fine_mask is indeed all 1s
     expected_bits = seq_q * seq_k
@@ -720,7 +678,7 @@ def test_all_valid_mask():
         q, k, v,
         cu_seqlens_q, cu_seqlens_k,
         seq_q, seq_k,
-        fine_mask, coarse_mask,
+        fine_mask
     )
 
     # Compare results - using same robust logic as test_sparse_attention_correctness
