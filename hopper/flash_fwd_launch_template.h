@@ -134,7 +134,8 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.sparse_mask_fine, params.sparse_mask_coarse, params.cu_m_blocks_q,
         params.sparse_mask_max_k_blocks,
         params.sparse_mask_fine_q_stride, params.sparse_mask_fine_k_stride,
-        params.sparse_mask_coarse_qtile_stride
+        params.sparse_mask_coarse_qtile_stride,
+        params.total_q
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.o_ptr),
