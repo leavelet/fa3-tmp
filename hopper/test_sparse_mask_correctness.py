@@ -40,9 +40,13 @@ def prepare_mask(
     """
     device = topk_indices.device
 
+    import math
     num_int64_per_block = (k_block_size + 63) // 64
     max_k_blocks = (max_seqlen_k + k_block_size - 1) // k_block_size
-    max_k_blocks = ((max_k_blocks + 15) // 16) * 16  # Pad to multiple of 16
+    # Pad max_k_blocks so that (max_k_blocks * num_int64_per_block) % 16 == 0
+    # This is required for TMA 128-byte alignment (16 int64_t = 128 bytes)
+    alignment = 16 // math.gcd(16, num_int64_per_block)
+    max_k_blocks = ((max_k_blocks + alignment - 1) // alignment) * alignment
     num_q_tiles = (total_q + q_tile_size - 1) // q_tile_size
 
     # IMPORTANT: Generate fine mask on CPU, because single element |= operations

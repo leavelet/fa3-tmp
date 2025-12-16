@@ -1177,10 +1177,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         CHECK_CONTIGUOUS(sparse_mask_fine);
         
         // sparse_mask_fine: [total_q, max_k_blocks, num_int64_per_block]
-        // max_k_blocks must be padded to 16 
+        // Row stride (max_k_blocks * num_int64_per_block) must be multiple of 16 for TMA 128-byte alignment
         TORCH_CHECK(sparse_mask_fine.dim() == 3, "sparse_mask_fine must be 3D");
         TORCH_CHECK(sparse_mask_fine.size(0) == total_q, "sparse_mask_fine dim 0 must match total_q");
-        TORCH_CHECK(sparse_mask_fine.size(1) % 16 ==0, "sparse_mask_fine dim 1 (max_k_blocks) must be padded to 16 for TMA load");
+        TORCH_CHECK((sparse_mask_fine.size(1) * sparse_mask_fine.size(2)) % 16 == 0,
+            "sparse_mask_fine row stride (max_k_blocks * num_int64_per_block) must be multiple of 16 for TMA alignment");
         
         params.use_sparse_mask = true;
         params.sparse_mask_fine = sparse_mask_fine.data_ptr<int64_t>();
