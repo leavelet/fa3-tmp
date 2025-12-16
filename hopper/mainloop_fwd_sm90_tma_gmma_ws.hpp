@@ -869,7 +869,7 @@ struct CollectiveMainloopFwdSm90 {
             } else if constexpr (Use_TMA_Mask) {
                 // TMA path: single thread triggers TMA load
                 pipeline_mask.producer_acquire(smem_pipe_write);
-                copy(params.tma_load_Mask.with(*pipeline_mask.producer_get_barrier(smem_pipe_write), 0 /*mcast_mask*/, TMA::CacheHintSm90::EVICT_LAST),
+                copy(params.tma_load_Mask.with(*pipeline_mask.producer_get_barrier(smem_pipe_write), 0 /*mcast_mask*/, TMA::CacheHintSm90::EVICT_FIRST),
                     tMaskgMask_TMA(_, m_block, n_block), tMasksMask_TMA(_, smem_pipe_write.index()));
             } else {
                 // cp.async path
