@@ -233,13 +233,19 @@ public:
             pipeline_params_k.producer_arv_count = NumProducerThreads;
         }
 
-        // mask will always be loaded use cp.async
+        // mask pipeline params: TMA path uses transaction_bytes, cp.async path uses arv_count
         PipelineParamsMask pipeline_params_mask;
         pipeline_params_mask.role = warp_group_idx == 0
             ? MainloopPipelineMask::ThreadCategory::Producer
             : MainloopPipelineMask::ThreadCategory::Consumer;
-        pipeline_params_mask.consumer_arv_count = !LargeHeadDimV ? NumMmaThreads : cutlass::NumThreadsPerWarpGroup;
-        pipeline_params_mask.producer_arv_count = NumProducerThreads;
+        if constexpr (CollectiveMainloop::Use_TMA_Mask) {
+            pipeline_params_mask.transaction_bytes = CollectiveMainloop::TmaTransactionBytesMask;
+            pipeline_params_mask.is_leader = warp_group_thread_idx == 0;
+            pipeline_params_mask.num_consumers = !LargeHeadDimV ? NumMmaThreads : cutlass::NumThreadsPerWarpGroup;
+        } else {
+            pipeline_params_mask.consumer_arv_count = !LargeHeadDimV ? NumMmaThreads : cutlass::NumThreadsPerWarpGroup;
+            pipeline_params_mask.producer_arv_count = NumProducerThreads;
+        }
 
         static_assert(is_same_v<PipelineParamsK, PipelineParamsVt>);
         PipelineParamsVt pipeline_params_vt = pipeline_params_k;

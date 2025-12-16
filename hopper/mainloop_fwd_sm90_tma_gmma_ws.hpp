@@ -276,17 +276,37 @@ struct CollectiveMainloopFwdSm90 {
         ClusterShape{}));
     using TMA_Qv = std::conditional_t<HasQv, TMA_Qv_, std::nullptr_t>;
 
+    // Mask shape: (total_q, max_k_blocks * num_int64_per_block)
+    using ShapeMask = cute::Shape<int32_t, int32_t>;
+    using StrideMask = cute::Stride<int64_t, _1>;
+    // Simple row-major layout for mask in smem: (kBlockM, kNumInt64PerBlock, kStages)
+    using SmemLayoutMask = Layout<Shape<Int<kBlockM>, Int<kNumInt64PerBlock>, Int<kStages>>,
+                                   Stride<Int<kNumInt64PerBlock>, _1, Int<kBlockM * kNumInt64PerBlock>>>;
+    using TMA_Mask_ = decltype(make_tma_copy(
+        SM90_TMA_LOAD{},
+        make_tensor(make_gmem_ptr(static_cast<int64_t const*>(nullptr)), ShapeMask{}, StrideMask{}),
+        take<0, 2>(SmemLayoutMask{}),
+        Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
+        _1{}));
+    using TMA_Mask = std::conditional_t<Has_sparse_mask && Use_TMA_KV, TMA_Mask_, std::nullptr_t>;
+
     // Set the bytes transferred in this TMA transaction (may involve multiple issues)
     static constexpr uint32_t TmaTransactionBytesQ = static_cast<uint32_t>(size(SmemLayoutQ{}) * cutlass::sizeof_bits_v<Element> / 8);
     static constexpr uint32_t TmaTransactionBytesK = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutK{})) * cutlass::sizeof_bits_v<Element> / 8);
     static constexpr uint32_t TmaTransactionBytesV = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutVt{})) * cutlass::sizeof_bits_v<Element> / 8);
     static constexpr uint32_t TmaTransactionBytesQv = static_cast<uint32_t>(size(SmemLayoutQv{}) * cutlass::sizeof_bits_v<Element> / 8);
+    static constexpr uint32_t TmaTransactionBytesMask = static_cast<uint32_t>(kBlockM * kNumInt64PerBlock * sizeof(int64_t));
+
+    // Whether to use TMA for loading mask (same condition as K/V TMA)
+    static constexpr bool Use_TMA_Mask = Use_TMA_KV && Has_sparse_mask;
 
     using PipelineTmaAsync = std::conditional_t<CUTE_STATIC_V(size(ClusterShape{})) == 1, typename cutlass::PipelineTmaAsyncNoCluster<kStages>, typename cutlass::PipelineTmaAsync<kStages>>;
+    // For mask, we don't need cluster multicast, so always use PipelineTmaAsyncNoCluster
+    using PipelineTmaAsyncMask = typename cutlass::PipelineTmaAsyncNoCluster<kStages>;
     using MainloopPipelineK = std::conditional_t<Use_TMA_KV, PipelineTmaAsync, typename cutlass::PipelineAsync<kStages>>;
     using MainloopPipelineV = std::conditional_t<!Transpose_V && Use_TMA_KV, PipelineTmaAsync, typename cutlass::PipelineAsync<kStages>>;
     using MainloopPipelineVt = std::conditional_t<Use_TMA_KV, PipelineTmaAsync, typename cutlass::PipelineAsync<kStages>>;
-    using MainloopPipelineMask = cutlass::PipelineAsync<kStages>;
+    using MainloopPipelineMask = std::conditional_t<Use_TMA_Mask, PipelineTmaAsyncMask, typename cutlass::PipelineAsync<kStages>>;
     // We always use TMA for K_new and V_new
     using MainloopPipelineKVNew = PipelineTmaAsync;
     using PipelineState = cutlass::PipelineState<kStages>;
@@ -412,6 +432,7 @@ struct CollectiveMainloopFwdSm90 {
         int64_t sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int64_per_block
         int64_t sparse_mask_fine_k_stride = 0;           // = num_int64_per_block
         int64_t sparse_mask_coarse_qtile_stride = 0;     // = max_k_blocks
+        int total_q = 0;                                 // total number of Q positions (for TMA Mask)
     };
 
     // Device side kernel params
@@ -454,6 +475,7 @@ struct CollectiveMainloopFwdSm90 {
         TMA_K tma_load_K_new;
         TMA_V tma_load_V_new;
         TMA_Qv tma_load_Qv;
+        TMA_Mask tma_load_Mask;
         float const softmax_scale_log2;
         float const* ptr_q_descale, *ptr_k_descale, *ptr_v_descale;
         StrideDescale const stride_q_descale, stride_k_descale, stride_v_descale;
@@ -477,6 +499,7 @@ struct CollectiveMainloopFwdSm90 {
         int64_t sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int64_per_block
         int64_t sparse_mask_fine_k_stride = 0;           // = num_int64_per_block
         int64_t sparse_mask_coarse_qtile_stride = 0;     // = max_k_blocks
+        int total_q = 0;                                 // total number of Q positions (for TMA Mask)
     };
 
     static Params
@@ -534,6 +557,27 @@ struct CollectiveMainloopFwdSm90 {
                 return nullptr;
             }
         }();
+        // Create TMA descriptor for mask if Has_sparse_mask and Use_TMA_KV
+        TMA_Mask tma_load_Mask = [&] {
+            if constexpr (Has_sparse_mask && Use_TMA_KV) {
+                // Mask shape: (total_q, max_k_blocks * num_int64_per_block)
+                // total_q is the first dimension, sparse_mask_fine_q_stride is the row stride
+                auto shape_Mask = make_shape(
+                    static_cast<int32_t>(args.total_q),                      // total_q rows
+                    static_cast<int32_t>(args.sparse_mask_fine_q_stride)     // max_k_blocks * num_int64_per_block cols
+                );
+                auto stride_Mask = make_stride(args.sparse_mask_fine_q_stride, Int<1>{});
+                Tensor mMask = make_tensor(make_gmem_ptr(args.sparse_mask_fine), shape_Mask, stride_Mask);
+                return make_tma_copy(
+                    SM90_TMA_LOAD{},
+                    mMask,
+                    take<0, 2>(SmemLayoutMask{}),
+                    Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
+                    _1{});  // no multicast for mask
+            } else {
+                return nullptr;
+            }
+        }();
         // If PackGQA, reshape Q to be ((qhead_per_khead, seqlen_q), head_size, nhead_k, batch_size)
         int const qhead_per_khead = !PackGQA ? 1 : cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K));
         auto const shape_Q_packed = cute::conditional_return<!PackGQA>(
@@ -579,7 +623,7 @@ struct CollectiveMainloopFwdSm90 {
                 cutlass::FastDivmod(page_size),  // page_size_divmod
                 cutlass::FastDivmod(!args.ptr_pagetable ? 1 : cute::ceil_div(page_size, kBlockN)),  // blockN_per_page_size_divmod
                 cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
-                tma_load_Q, tma_load_K, tma_load_V, tma_load_K_new, tma_load_V_new, tma_load_Qv,
+                tma_load_Q, tma_load_K, tma_load_V, tma_load_K_new, tma_load_V_new, tma_load_Qv, tma_load_Mask,
                 !Has_softcap ? float(args.softmax_scale * M_LOG2E) : float(args.softcap_val * M_LOG2E),
                 args.ptr_q_descale, args.ptr_k_descale, args.ptr_v_descale,
                 args.stride_q_descale, args.stride_k_descale, args.stride_v_descale,
@@ -593,7 +637,8 @@ struct CollectiveMainloopFwdSm90 {
                 args.sparse_mask_fine, args.sparse_mask_coarse, args.cu_m_blocks_q,
                 args.sparse_mask_max_k_blocks,
                 args.sparse_mask_fine_q_stride, args.sparse_mask_fine_k_stride,
-                args.sparse_mask_coarse_qtile_stride};
+                args.sparse_mask_coarse_qtile_stride,
+                args.total_q};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -612,6 +657,9 @@ struct CollectiveMainloopFwdSm90 {
         if constexpr (AppendKV) {
             cute::prefetch_tma_descriptor(params.tma_load_K_new.get_tma_descriptor());
             cute::prefetch_tma_descriptor(params.tma_load_V_new.get_tma_descriptor());
+        }
+        if constexpr (Use_TMA_Mask) {
+            cute::prefetch_tma_descriptor(params.tma_load_Mask.get_tma_descriptor());
         }
     }
 
@@ -786,10 +834,43 @@ struct CollectiveMainloopFwdSm90 {
             }
         }
 
+        // Set up TMA for Mask loading
+        Tensor sMask = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_mask.data()), SmemLayoutMask{});
+        auto [tMaskgMask_TMA, tMasksMask_TMA] = [&] {
+            if constexpr (Use_TMA_Mask) {
+                // For TMA, we create tensor views using the TMA descriptor
+                // The mask is laid out as (total_q, max_k_blocks * num_int64_per_block) in gmem
+                // We load tile of (kBlockM, kNumInt64PerBlock) at a time
+                auto shape_Mask_gmem = make_shape(
+                    static_cast<int32_t>(params.total_q),                     // total_q rows (must match TMA descriptor)
+                    static_cast<int32_t>(params.sparse_mask_fine_q_stride)    // total cols = max_k_blocks * num_int64_per_block
+                );
+                Tensor mMask_TMA = params.tma_load_Mask.get_tma_tensor(shape_Mask_gmem);
+                // Apply offset for this Q block
+                Tensor gMask_TMA = local_tile(
+                    domain_offset(make_coord(seqlen_info.offset_q, _0{}), mMask_TMA),
+                    Shape<Int<kBlockM>, Int<kNumInt64PerBlock>>{},
+                    make_coord(_, _)  // (m_block, n_block * kNumInt64PerBlock offset)
+                );
+                auto block_tma_Mask = params.tma_load_Mask.get_slice(_0{});
+                Tensor tMaskgMask = group_modes<0, 3>(block_tma_Mask.partition_S(gMask_TMA));  // (TMA, m_block, k_offset)
+                Tensor tMasksMask = group_modes<0, 3>(block_tma_Mask.partition_D(sMask));  // (TMA, PIPE)
+                return cute::make_tuple(tMaskgMask, tMasksMask);
+            } else {
+                return cute::make_tuple(nullptr, nullptr);
+            }
+        }();
+
         auto load_Mask = [&] (int const m_block, int const n_block, auto const& smem_pipe_write) {
             if constexpr (!Has_sparse_mask) {
                 return;
+            } else if constexpr (Use_TMA_Mask) {
+                // TMA path: single thread triggers TMA load
+                pipeline_mask.producer_acquire(smem_pipe_write);
+                copy(params.tma_load_Mask.with(*pipeline_mask.producer_get_barrier(smem_pipe_write), 0 /*mcast_mask*/, TMA::CacheHintSm90::EVICT_LAST),
+                    tMaskgMask_TMA(_, m_block, n_block), tMasksMask_TMA(_, smem_pipe_write.index()));
             } else {
+                // cp.async path
                 pipeline_mask.producer_acquire(smem_pipe_write);
 
                 int64_t* stage_smem_base = shared_storage.tensors.mainloop.smem_mask.data() + 
@@ -930,7 +1011,12 @@ struct CollectiveMainloopFwdSm90 {
         }
 
         if constexpr (Has_sparse_mask) {
-            load_Mask(m_block, n_block, smem_pipe_write);
+            // TMA path: should_load_KV thread triggers the load; cp.async path: all threads participate
+            if constexpr (Use_TMA_Mask) {
+                if (should_load_KV) { load_Mask(m_block, n_block, smem_pipe_write); }
+            } else {
+                load_Mask(m_block, n_block, smem_pipe_write);
+            }
         }
 
         if constexpr (Use_TMA_Q) {
@@ -1008,7 +1094,12 @@ struct CollectiveMainloopFwdSm90 {
                 }
             }
             if constexpr (Has_sparse_mask) {
-                load_Mask(m_block, n_block, smem_pipe_write);
+                // TMA path: should_load_KV thread triggers the load; cp.async path: all threads participate
+                if constexpr (Use_TMA_Mask) {
+                    if (should_load_KV) { load_Mask(m_block, n_block, smem_pipe_write); }
+                } else {
+                    load_Mask(m_block, n_block, smem_pipe_write);
+                }
             }
             n_block_prev = n_block;
             if constexpr (Transpose_V) { copy_Vt_to_V(smem_pipe_write_v); }
