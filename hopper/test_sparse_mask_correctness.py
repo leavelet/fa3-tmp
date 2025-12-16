@@ -44,6 +44,7 @@ def prepare_mask(
 
     num_int64_per_block = (k_block_size + 63) // 64
     max_k_blocks = (max_seqlen_k + k_block_size - 1) // k_block_size
+    max_k_blocks = ((max_k_blocks + 15) // 16) * 16  # Pad to multiple of 16
     num_q_tiles = (total_q + q_tile_size - 1) // q_tile_size
 
     # IMPORTANT: Generate fine mask on CPU, because single element |= operations
@@ -489,13 +490,34 @@ def test_sparse_attention_correctness():
         # Compute reference output (supports varlen, computed per batch)
         out_ref = reference_sparse_attention(q, k, v, topk_indices, cu_seqlens_q, cu_seqlens_k)
 
-        # Call FA3 sparse attention
-        out_fa3 = flash_attn_varlen_func_sparse(
-            q, k, v,
-            cu_seqlens_q, cu_seqlens_k,
-            max_seqlen_q, max_seqlen_k,
-            fine_mask, coarse_mask,
-        )
+        # Warmup FA3 sparse attention
+        for _ in range(3):
+            _ = flash_attn_varlen_func_sparse(
+                q, k, v,
+                cu_seqlens_q, cu_seqlens_k,
+                max_seqlen_q, max_seqlen_k,
+                fine_mask, coarse_mask,
+            )
+
+        # Timing FA3 sparse attention with CUDA events
+        torch.cuda.synchronize()
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+
+        num_runs = 10
+        start_event.record()
+        for _ in range(num_runs):
+            out_fa3 = flash_attn_varlen_func_sparse(
+                q, k, v,
+                cu_seqlens_q, cu_seqlens_k,
+                max_seqlen_q, max_seqlen_k,
+                fine_mask, coarse_mask,
+            )
+        end_event.record()
+        torch.cuda.synchronize()
+
+        elapsed_ms = start_event.elapsed_time(end_event) / num_runs
+        print(f"  FA3 Sparse Attention Time: {elapsed_ms:.3f} ms")
 
         # Compare results
         # Use more robust error checking logic:
