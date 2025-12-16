@@ -22,7 +22,7 @@ def prepare_mask(
     max_seqlen_k: int,
     k_block_size: int,               # kBlockN, determined by tile_size
     q_tile_size: int,                # kBlockM, determined by tile_size
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     """
     Generates the sparse mask required by FA3 based on topk indices.
 
@@ -68,6 +68,8 @@ def prepare_mask(
                 # Use OR operation to set bit (works correctly on CPU)
                 fine_mask[q_idx, block_idx, word_idx] |= (1 << bit_idx)
 
+    # Move to GPU before returning
+    fine_mask = fine_mask.to(device)
     return fine_mask
 
 
