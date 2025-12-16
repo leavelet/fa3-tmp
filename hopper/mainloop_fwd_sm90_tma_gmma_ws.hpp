@@ -836,7 +836,7 @@ struct CollectiveMainloopFwdSm90 {
 
         // Set up TMA for Mask loading
         Tensor sMask = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_mask.data()), SmemLayoutMask{});
-        auto [tMaskgMask_TMA, tMasksMask_TMA] = [&] {
+        auto tMaskgMask_tMasksMask_tuple = [&] {
             if constexpr (Use_TMA_Mask) {
                 // For TMA, we create tensor views using the TMA descriptor
                 // The mask is laid out as (total_q, max_k_blocks * num_int64_per_block) in gmem
@@ -860,6 +860,8 @@ struct CollectiveMainloopFwdSm90 {
                 return cute::make_tuple(nullptr, nullptr);
             }
         }();
+        auto tMaskgMask_TMA = cute::get<0>(tMaskgMask_tMasksMask_tuple);
+        auto tMasksMask_TMA = cute::get<1>(tMaskgMask_tMasksMask_tuple);
 
         auto load_Mask = [&] (int const m_block, int const n_block, auto const& smem_pipe_write) {
             if constexpr (!Has_sparse_mask) {
