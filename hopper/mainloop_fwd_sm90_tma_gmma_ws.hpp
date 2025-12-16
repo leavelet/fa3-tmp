@@ -797,7 +797,7 @@ struct CollectiveMainloopFwdSm90 {
 
                 int64_t const* src_base_common = params.sparse_mask_fine + 
                                                 n_block * params.sparse_mask_fine_k_stride + 
-                                                seqlen_info.offset_q * params.sparse_mask_fine_q_stride;
+                                                (seqlen_info.offset_q + m_block * kBlockM) * params.sparse_mask_fine_q_stride;
 
                 constexpr int total_elems = kBlockM * kNumInt64PerBlock;
 
