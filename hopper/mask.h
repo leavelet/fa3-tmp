@@ -163,7 +163,7 @@ struct Mask {
 
 };
 
-template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma>
+template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma, bool SwapAB=false>
 struct SparseMask {
     using Element = int64_t;
     static constexpr int kNumInt64PerBlock = (kBlockN + 63) / 64;
@@ -174,13 +174,16 @@ struct SparseMask {
     int const* cu_m_blocks_q;               // [batch + 1] cumulative Q tiles per batch
     int const max_k_blocks;
     int const coarse_qtile_stride;          // = max_k_blocks
+    cutlass::FastDivmod const qhead_per_khead_divmod;
 
     CUTLASS_DEVICE
     SparseMask(const int thread_idx, const int seqlen_q, const int seqlen_k,
                bool const* coarse_mask_ptr,
                int const* cu_m_blocks_q,
                int const max_k_blocks,
-               int const coarse_qtile_stride)
+               int const coarse_qtile_stride,
+               cutlass::FastDivmod const qhead_per_khead_divmod
+            )
         : thread_idx(thread_idx)
         , seqlen_q(seqlen_q)
         , seqlen_k(seqlen_k)
@@ -188,6 +191,7 @@ struct SparseMask {
         , cu_m_blocks_q(cu_m_blocks_q)
         , max_k_blocks(max_k_blocks)
         , coarse_qtile_stride(coarse_qtile_stride)
+        , qhead_per_khead_divmod(qhead_per_khead_divmod)
     {
     }
 
@@ -201,78 +205,67 @@ struct SparseMask {
 
     // smem_mask_ptr -> current smem in stage
     //  [kBlockM, kNumInt64PerBlock] (Row-Major)
-    // Optimized version: use thread0_mma to get compile-time constant column indices
-    template <bool Seqlenk_mask, bool SwapAB=false, typename Engine, typename Layout>
+    template <bool Seqlenk_mask=false, typename Engine, typename Layout>
     CUTLASS_DEVICE
-    void apply(Tensor<Engine, Layout> &tSrS, 
-               int const m_block, 
-               int const n_block, 
+    void apply(Tensor<Engine, Layout> &tSrS, const int m_block, const int n_block, 
                int64_t const* smem_mask_ptr) const {
         
         auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
-        auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
-        
-        static constexpr int Row = !SwapAB ? 0 : 1;
-        static constexpr int Col = !SwapAB ? 1 : 0;
-
-        Tensor cS = cute::make_identity_tensor(Shape<Int<!SwapAB ? kBlockM : kBlockN>, Int<!SwapAB ? kBlockN : kBlockM>>{});
-        Tensor tScS = thread_mma.partition_C(cS);
-        Tensor t0ScS = thread0_mma.partition_C(cS);
+        static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
 
         Tensor tSrS_rowcol = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tSrS.layout()));
         Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
-        Tensor t0ScS_rowcol = make_tensor(t0ScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(t0ScS.layout()));
-        
-        // Use thread0's column indices (compile-time constants) with thread-specific offset
-        int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
-        int const seqlenk_col_limit = seqlen_k - n_block * kBlockN - thread_col_offset;
 
-        // #pragma unroll // don't unroll to reduce register usage
+        int const k_block_idx = n_block;
+        static constexpr int kMmaThreadsPerRow = size<0, 0>(typename TiledMma::AtomLayoutC_TV{});
+
+        #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
-            int const local_row = get<Row>(tScS_rowcol(m, _0{}));
-            int const global_row = m_block * kBlockM + local_row;
-
-            if (global_row >= seqlen_q) {
-                #pragma unroll
-                for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
-                    tSrS_rowcol(m, n) = -INFINITY;
-                }
-                continue;
-            }
-
-            // Smem Layout: [kBlockM, kNumInt64PerBlock]
-            int64_t const* row_mask_ptr = smem_mask_ptr + local_row * kNumInt64PerBlock;
+            int local_row = get<Row>(tScS_rowcol(m, _0{}));
             
-            // Preload entire row's mask into registers to reduce smem access
-            // kNumInt64PerBlock is compile-time constant, so this array lives in registers
-            int64_t mask_regs[kNumInt64PerBlock];
-            #pragma unroll
-            for (int w = 0; w < kNumInt64PerBlock; ++w) {
-                mask_regs[w] = row_mask_ptr[w];
+            int global_row_idx;
+            if constexpr (!PackGQA) {
+                global_row_idx = local_row + m_block * kBlockM;
+            } else {
+                int mma_m_idx = qhead_per_khead_divmod.divide(m_block * kBlockM + local_row);
+                global_row_idx = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
+            }
+            
+            uint64_t mask_cache[kNumInt64PerBlock];
+            
+            bool const is_row_safe = (global_row_idx < seqlen_q) && (k_block_idx < max_k_blocks);
+
+            if (is_row_safe) {
+                int const smem_offset = local_row * kNumInt64PerBlock;
+                
+                #pragma unroll
+                for (int i = 0; i < kNumInt64PerBlock; ++i) {
+                    mask_cache[i] = static_cast<uint64_t>(smem_mask_ptr[smem_offset + i]);
+                }
+            } else {
+                uint64_t fill_val = (k_block_idx >= max_k_blocks) ? 0ull : ~0ull;
+                #pragma unroll
+                for (int i = 0; i < kNumInt64PerBlock; ++i) mask_cache[i] = fill_val;
             }
 
-            #pragma unroll 2 // don't fully unroll to reduce register usage
+            #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
-                // Use thread0's compile-time constant column index
-                int const col0 = int(get<Col>(t0ScS_rowcol(_0{}, n)));
+                int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
                 
-                // Check seqlen_k bound using pre-computed limit
+                bool is_valid = true;
                 if constexpr (Seqlenk_mask) {
-                    if (col0 >= seqlenk_col_limit) {
-                        tSrS_rowcol(m, n) = -INFINITY;
-                        continue;
-                    }
+                    is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
                 }
 
-                // Compute actual token position with thread offset
-                int const token_in_block = col0 + thread_col_offset;
-                int const word_idx = token_in_block / 64;
-                int const bit_idx = token_in_block % 64;
+                if (is_valid && global_row_idx < seqlen_q) {
+                    int const word_idx = token_in_block / 64;
+                    int const bit_idx = token_in_block % 64;
+                     if (!((mask_cache[word_idx] >> bit_idx) & 1)) {
+                         is_valid = false;
+                     }
+                }
                 
-                // Read from register array instead of smem
-                bool const sparse_valid = (mask_regs[word_idx] >> bit_idx) & 1;
-                
-                if (!sparse_valid) {
+                if (!is_valid) {
                     tSrS_rowcol(m, n) = -INFINITY;
                 }
             }

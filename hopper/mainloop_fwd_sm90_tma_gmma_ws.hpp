@@ -791,29 +791,34 @@ struct CollectiveMainloopFwdSm90 {
                 return;
             } else {
                 pipeline_mask.producer_acquire(smem_pipe_write);
-                int64_t* stage_smem_base = shared_storage.tensors.mainloop.smem_mask.data() + smem_pipe_write.index() * (kBlockM * kNumInt64PerBlock);
 
-                int const lane_idx = threadIdx.x % cutlass::NumThreadsPerWarpGroup;
+                int64_t* stage_smem_base = shared_storage.tensors.mainloop.smem_mask.data() + 
+                                        smem_pipe_write.index() * (kBlockM * kNumInt64PerBlock);
+
+                int64_t const* src_base_common = params.sparse_mask_fine + 
+                                                n_block * params.sparse_mask_fine_k_stride + 
+                                                seqlen_info.offset_q * params.sparse_mask_fine_q_stride;
+
                 constexpr int total_elems = kBlockM * kNumInt64PerBlock;
-                int64_t const* src_base_k = params.sparse_mask_fine + n_block * params.sparse_mask_fine_k_stride;
-                // Producer load
-                for (int i = lane_idx; i < kBlockM * kNumInt64PerBlock; i += cutlass::NumThreadsPerWarpGroup) {
-                    int const row_phys = i / kNumInt64PerBlock;
-                    int const word_idx = i % kNumInt64PerBlock;
 
-                    int row_logic = m_block * kBlockM + row_phys;
-                    if constexpr (PackGQA) {
-                        row_logic = params.qhead_per_khead_divmod.divide(m_block * kBlockM + row_phys);
-                    }
+                int const block_row_start = m_block * kBlockM;
 
-                    bool valid = row_logic < seqlen_info.seqlen_q;
+                #pragma unroll
+                for (int i = thread_idx; i < total_elems; i += NumProducerThreads) {
                     
-                    int64_t const* src = src_base_k + 
-                                 (seqlen_info.offset_q + row_logic) * params.sparse_mask_fine_q_stride + 
-                                 word_idx;
+                    int const row_offset = i / kNumInt64PerBlock;
+                    int const word_idx   = i % kNumInt64PerBlock;
+
+                    int const row_logic = block_row_start + row_offset;
+                    bool const valid = (row_logic < seqlen_info.seqlen_q);
+
+                    int64_t const* src = src_base_common + 
+                                        row_offset * params.sparse_mask_fine_q_stride + 
+                                        word_idx;
                     
                     flash::cp_async_ca_zfill(stage_smem_base + i, src, valid);
                 }
+
                 flash::cp_async_fence();
                 pipeline_mask.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
             }
@@ -1200,7 +1205,8 @@ struct CollectiveMainloopFwdSm90 {
             thread_idx, seqlen_q, seqlen_k,
             params.sparse_mask_coarse, params.cu_m_blocks_q,
             params.sparse_mask_max_k_blocks,
-            params.sparse_mask_coarse_qtile_stride
+            params.sparse_mask_coarse_qtile_stride,
+            params.qhead_per_khead_divmod
         );
 
         float softcap_val = params.softcap_val;
