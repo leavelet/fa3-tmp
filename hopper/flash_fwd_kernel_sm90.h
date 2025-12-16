@@ -263,7 +263,13 @@ public:
                 return MainloopPipelineK(shared_storage.pipelines.pipeline_k, pipeline_params_k);
             }
         }();
-        MainloopPipelineMask pipeline_mask = MainloopPipelineMask(shared_storage.pipelines.pipeline_mask, pipeline_params_mask);
+        MainloopPipelineMask pipeline_mask = [&] {
+            if constexpr (CollectiveMainloop::Use_TMA_Mask) {
+                return MainloopPipelineMask(shared_storage.pipelines.pipeline_mask, pipeline_params_mask, ClusterShape{});
+            } else {
+                return MainloopPipelineMask(shared_storage.pipelines.pipeline_mask, pipeline_params_mask);
+            }
+        }();
         // MainloopPipelineV pipeline_v(shared_storage.pipelines.pipeline_v, pipeline_params_v, ClusterShape{});
         MainloopPipelineV pipeline_v = [&] {
             if constexpr (!Transpose_V) {
