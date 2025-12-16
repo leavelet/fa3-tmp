@@ -236,7 +236,7 @@ struct SparseMask {
             uint64_t mask_cache[kNumInt64PerBlock];
             
             bool const is_row_safe = (global_row_idx < seqlen_q) && (k_block_idx < max_k_blocks);
-
+            
             if (is_row_safe) {
                 int const smem_offset = local_row * kNumInt64PerBlock;
                 
@@ -259,17 +259,12 @@ struct SparseMask {
                     is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
                 }
 
-                if (is_valid && global_row_idx < seqlen_q) {
-                    int const word_idx = token_in_block / 64;
-                    int const bit_idx = token_in_block % 64;
-                     if (!((mask_cache[word_idx] >> bit_idx) & 1)) {
-                         is_valid = false;
-                     }
-                }
-                
-                if (!is_valid) {
-                    tSrS_rowcol(m, n) = -INFINITY;
-                }
+                is_valid = is_valid && is_row_safe;
+                int const word_idx = token_in_block / 64;
+                int const bit_idx = token_in_block % 64;
+                bool const mask_bit = (mask_cache[word_idx] >> bit_idx) & 1;
+                bool const final_keep = is_valid && mask_bit;
+                tSrS_rowcol(m, n) = final_keep ? tSrS_rowcol(m, n) : -INFINITY;
             }
         }
     }
