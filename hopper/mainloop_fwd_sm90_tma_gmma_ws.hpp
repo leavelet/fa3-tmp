@@ -1321,8 +1321,10 @@ struct CollectiveMainloopFwdSm90 {
             // Apply mask: use sparse_mask when Has_sparse_mask, otherwise use regular causal/local mask
             if constexpr (Has_sparse_mask) {
                 consumer_wait(pipeline_mask, smem_pipe_read);
-                int const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
-                              smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock);
+                uint32_t const* mask_ptr = reinterpret_cast<uint32_t const*>(
+                    shared_storage.tensors.mainloop.smem_mask.data() + 
+                    smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock)
+                );
                 sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
                 pipeline_mask.consumer_release(smem_pipe_read);
             } else {
@@ -1353,11 +1355,6 @@ struct CollectiveMainloopFwdSm90 {
                 ++smem_pipe_read;
                 Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
                 if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_k, smem_pipe_read); }
-                if constexpr (Has_sparse_mask) {
-                    if (!UseSchedulerBarrier || warp_group_idx == 0) {
-                        consumer_wait(pipeline_mask, smem_pipe_read);
-                    }
-                }
                 warp_scheduler_barrier_sync();
                 flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
                 if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
@@ -1375,6 +1372,9 @@ struct CollectiveMainloopFwdSm90 {
                     flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
                 }
                 scoremod_premask_fn(tSrS);
+                if constexpr (Has_sparse_mask) {
+                    consumer_wait(pipeline_mask, smem_pipe_read);
+                }
                 mask_fn(tSrS, n_block);
                 if constexpr (Has_sparse_mask) {
                     pipeline_mask.consumer_release(smem_pipe_read); // release mask
@@ -1398,8 +1398,10 @@ struct CollectiveMainloopFwdSm90 {
             // (Is_causal and Is_local are both false in this case, so we need a separate branch)
             if constexpr (Has_sparse_mask) {
                 auto sparse_mask_fn = [&](auto& tSrS, int n_block) {
-                    int const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
-                              smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock);
+                    uint32_t const* mask_ptr = reinterpret_cast<uint32_t const*>(
+                        shared_storage.tensors.mainloop.smem_mask.data() + 
+                        smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock)
+                    );
                     sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
                 };
                 #pragma unroll 1
@@ -1514,8 +1516,10 @@ struct CollectiveMainloopFwdSm90 {
             // First iteration mask function: use sparse_mask when Has_sparse_mask
             auto first_iter_mask_fn = [&](auto& tSrS, int n_block) {
                 if constexpr (Has_sparse_mask) {
-                    int const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
-                              smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock);
+                    uint32_t const* mask_ptr = reinterpret_cast<uint32_t const*>(
+                        shared_storage.tensors.mainloop.smem_mask.data() + 
+                        smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock)
+                    );
                     sparse_mask.template apply<true /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
                 } else {
                     mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
@@ -1526,8 +1530,10 @@ struct CollectiveMainloopFwdSm90 {
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) {
                     if constexpr (Has_sparse_mask) {
-                        int const* mask_ptr = shared_storage.tensors.mainloop.smem_mask.data() + 
-                              smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock);
+                        uint32_t const* mask_ptr = reinterpret_cast<uint32_t const*>(
+                            shared_storage.tensors.mainloop.smem_mask.data() + 
+                            smem_pipe_read.index() * (kBlockM * kNumInt32PerBlock)
+                        );
                         sparse_mask.template apply<false /*Seqlenk_mask*/>(tSrS, m_block, n_block, mask_ptr);
                     } else {
                         mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);

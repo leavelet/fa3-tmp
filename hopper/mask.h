@@ -190,7 +190,7 @@ struct SparseMask {
     template <bool Seqlenk_mask=false, typename Engine, typename Layout>
     CUTLASS_DEVICE
     void apply(Tensor<Engine, Layout> &tSrS, const int m_block, const int n_block, 
-               int const* __restrict__ smem_mask_ptr) const {
+               uint32_t const* __restrict__ smem_mask_ptr) const {
         
         auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
         static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
@@ -201,6 +201,8 @@ struct SparseMask {
         Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
 
         static constexpr int kMmaThreadsPerRow = size<0, 0>(typename TiledMma::AtomLayoutC_TV{});
+
+        const bool is_block_safe = n_block < max_k_blocks;
         
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
@@ -216,11 +218,22 @@ struct SparseMask {
             
             int const smem_offset = local_row * kNumInt32PerBlock;
 
-            bool const is_row_safe = (global_row_idx < seqlen_q) && (n_block < max_k_blocks);
+            bool const is_row_safe = (global_row_idx < seqlen_q) && is_block_safe;
+
+            uint32_t cached_mask_word = 0;
+            int cached_word_idx = -1;
             
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                 int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
+                
+                int const word_idx = token_in_block / 32;
+                int const bit_idx = token_in_block % 32;
+
+                cached_mask_word = (word_idx == cached_word_idx) ? cached_mask_word : smem_mask_ptr[smem_offset + word_idx];
+                cached_word_idx = word_idx;
+
+                bool const mask_bit = (cached_mask_word >> bit_idx) & 1;
                 
                 bool is_valid = true;
                 if constexpr (Seqlenk_mask) {
@@ -228,9 +241,6 @@ struct SparseMask {
                 }
 
                 is_valid = is_valid && is_row_safe;
-                int const word_idx = token_in_block / 32;
-                int const bit_idx = token_in_block % 32;
-                bool const mask_bit = ((uint32_t)(smem_mask_ptr[smem_offset + word_idx]) >> bit_idx) & 1;
                 bool const final_keep = is_valid && mask_bit;
                 tSrS_rowcol(m, n) = final_keep ? tSrS_rowcol(m, n) : -INFINITY;
             }
