@@ -221,9 +221,8 @@ struct SparseMask {
             uint32_t r_mask_cache[kNumInt32PerBlock];
 
             if constexpr (kNumInt32PerBlock == 4) {
-                using vec_type = uint4;
-                vec_type* vec_ptr = reinterpret_cast<vec_type*>(smem_mask_ptr + local_row * kNumInt32PerBlock);
-                vec_type v = *vec_ptr; 
+                auto vec_ptr = reinterpret_cast<const uint4*>(smem_mask_ptr + local_row * kNumInt32PerBlock);
+                auto v = *vec_ptr; 
                 r_mask_cache[0] = v.x; r_mask_cache[1] = v.y; r_mask_cache[2] = v.z; r_mask_cache[3] = v.w;
             } else {
                 const int smem_offset = local_row * kNumInt32PerBlock;
