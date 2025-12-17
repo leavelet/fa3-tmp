@@ -171,7 +171,6 @@ struct SparseMask {
     int const seqlen_q, seqlen_k;
     int const max_k_blocks;
     cutlass::FastDivmod const qhead_per_khead_divmod;
-    static constexpr int kPrefetchDistance = 4;
 
     CUTLASS_DEVICE
     SparseMask(const int thread_idx, const int seqlen_q, const int seqlen_k,
@@ -202,11 +201,13 @@ struct SparseMask {
         Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
 
         static constexpr int kMmaThreadsPerRow = size<0, 0>(typename TiledMma::AtomLayoutC_TV{});
+
         const bool is_block_safe = n_block < max_k_blocks;
         
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
             int local_row = get<Row>(tScS_rowcol(m, _0{}));
+            
             int global_row_idx;
             if constexpr (!PackGQA) {
                 global_row_idx = local_row + m_block * kBlockM;
@@ -214,43 +215,31 @@ struct SparseMask {
                 int mma_m_idx = qhead_per_khead_divmod.divide(m_block * kBlockM + local_row);
                 global_row_idx = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
             }
+            
             int const smem_offset = local_row * kNumInt32PerBlock;
+
             bool const is_row_safe = (global_row_idx < seqlen_q) && is_block_safe;
 
-            int const first_token = int(get<Col>(tScS_rowcol(m, _0{})));
-            int cur_word_idx = first_token / 32;
+            uint32_t cached_mask_word = 0;
+            int cached_word_idx = -1;
             
-            uint32_t curr_mask_word = smem_mask_ptr[smem_offset + cur_word_idx];
-            uint32_t next_mask_word = 0; 
-            int next_loaded_word_idx = -1;
-
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                 int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
+                
                 int const word_idx = token_in_block / 32;
                 int const bit_idx = token_in_block % 32;
 
+                cached_mask_word = (word_idx == cached_word_idx) ? cached_mask_word : smem_mask_ptr[smem_offset + word_idx];
+                cached_word_idx = word_idx;
 
-                if (word_idx != cur_word_idx) {
-                    curr_mask_word = next_mask_word;
-                    cur_word_idx = word_idx;
-                }
-
-                if (n + kPrefetchDistance < size<1>(tSrS_rowcol)) {
-                    int const future_token = int(get<Col>(tScS_rowcol(m, n + kPrefetchDistance)));
-                    int const future_word = future_token / 32;
-
-                    if (future_word != cur_word_idx && future_word != next_loaded_word_idx) {
-                        next_mask_word = smem_mask_ptr[smem_offset + future_word];
-                        next_loaded_word_idx = future_word;
-                    }
-                }
-
-                bool const mask_bit = (curr_mask_word >> bit_idx) & 1;
+                bool const mask_bit = (cached_mask_word >> bit_idx) & 1;
+                
                 bool is_valid = true;
                 if constexpr (Seqlenk_mask) {
                     is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
                 }
+
                 is_valid = is_valid && is_row_safe;
                 bool const final_keep = is_valid && mask_bit;
                 tSrS_rowcol(m, n) = final_keep ? tSrS_rowcol(m, n) : -INFINITY;
