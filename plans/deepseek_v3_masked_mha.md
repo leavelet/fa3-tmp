@@ -195,8 +195,8 @@ struct Flash_fwd_params : public Qkv_params {
     int sparse_mask_k_block_size;                  // kBlockN
     int sparse_mask_max_k_blocks;                  // max number of K blocks
     
-    index_t sparse_mask_fine_k_stride;             // = num_int32_per_block
-    index_t sparse_mask_fine_q_stride;             // = max_k_blocks * num_int32_per_block
+    int sparse_mask_fine_k_stride;             // = num_int32_per_block
+    int sparse_mask_fine_q_stride;             // = max_k_blocks * num_int32_per_block
     
     bool use_sparse_mask;
 };
