@@ -171,7 +171,7 @@ struct SparseMask {
     int const seqlen_q, seqlen_k;
     int const max_k_blocks;
     cutlass::FastDivmod const qhead_per_khead_divmod;
-    static constexpr int kPrefetchDistance = 4;
+    static constexpr int kPrefetchDistance = 8;
 
     CUTLASS_DEVICE
     SparseMask(const int thread_idx, const int seqlen_q, const int seqlen_k,
