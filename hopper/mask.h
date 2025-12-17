@@ -204,7 +204,7 @@ struct SparseMask {
 
         const bool is_block_safe = n_block < max_k_blocks;
         
-        #pragma unroll
+        #pragma unroll 4
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
             int local_row = get<Row>(tScS_rowcol(m, _0{}));
             
@@ -215,14 +215,24 @@ struct SparseMask {
                 int mma_m_idx = qhead_per_khead_divmod.divide(m_block * kBlockM + local_row);
                 global_row_idx = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
             }
-            
-            int const smem_offset = local_row * kNumInt32PerBlock;
 
             bool const is_row_safe = (global_row_idx < seqlen_q) && is_block_safe;
 
-            uint32_t cached_mask_word = 0;
-            int cached_word_idx = -1;
-            
+            uint32_t r_mask_cache[kNumInt32PerBlock];
+
+            if constexpr (kNumInt32PerBlock == 4) {
+                using vec_type = uint4;
+                vec_type* vec_ptr = reinterpret_cast<vec_type*>(smem_mask_ptr + local_row * kNumInt32PerBlock);
+                vec_type v = *vec_ptr; 
+                r_mask_cache[0] = v.x; r_mask_cache[1] = v.y; r_mask_cache[2] = v.z; r_mask_cache[3] = v.w;
+            } else {
+                const int smem_offset = local_row * kNumInt32PerBlock;
+                #pragma unroll
+                for (int i = 0; i < kNumInt32PerBlock; ++i) {
+                    r_mask_cache[i] = smem_mask_ptr[smem_offset + i];
+                }
+            }
+
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                 int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
@@ -230,19 +240,20 @@ struct SparseMask {
                 int const word_idx = token_in_block / 32;
                 int const bit_idx = token_in_block % 32;
 
-                cached_mask_word = (word_idx == cached_word_idx) ? cached_mask_word : smem_mask_ptr[smem_offset + word_idx];
-                cached_word_idx = word_idx;
-
-                bool const mask_bit = (cached_mask_word >> bit_idx) & 1;
+                bool const mask_bit = (r_mask_cache[word_idx] >> bit_idx) & 1;
                 
-                bool is_valid = true;
                 if constexpr (Seqlenk_mask) {
-                    is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
+                    const bool is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
+                    bool const final_keep = is_valid && mask_bit && is_row_safe;
+                    if (!final_keep) {
+                        tSrS_rowcol(m, n) = -INFINITY;
+                    }
+                } else {
+                    bool const final_keep = mask_bit && is_row_safe;
+                    if (!final_keep) {
+                        tSrS_rowcol(m, n) = -INFINITY;
+                    }
                 }
-
-                is_valid = is_valid && is_row_safe;
-                bool const final_keep = is_valid && mask_bit;
-                tSrS_rowcol(m, n) = final_keep ? tSrS_rowcol(m, n) : -INFINITY;
             }
         }
     }
