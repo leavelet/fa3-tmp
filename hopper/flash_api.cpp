@@ -1173,20 +1173,19 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // Handle sparse mask for Masked MHA (topk-based sparse attention)
     if (sparse_mask_fine_.has_value()) {
         auto sparse_mask_fine = sparse_mask_fine_.value();
-        TORCH_CHECK(sparse_mask_fine.dtype() == torch::kInt64, "sparse_mask_fine must have dtype int64");
+        TORCH_CHECK(sparse_mask_fine.dtype() == torch::kInt32, "sparse_mask_fine must have dtype int32");
         CHECK_CONTIGUOUS(sparse_mask_fine);
         
         // sparse_mask_fine: [total_q, max_k_blocks, num_int64_per_block]
         // Row stride (max_k_blocks * num_int64_per_block) must be multiple of 16 for TMA 128-byte alignment
         TORCH_CHECK(sparse_mask_fine.dim() == 3, "sparse_mask_fine must be 3D");
         TORCH_CHECK(sparse_mask_fine.size(0) == total_q, "sparse_mask_fine dim 0 must match total_q");
-        TORCH_CHECK((sparse_mask_fine.size(1) * sparse_mask_fine.size(2)) % 16 == 0,
-            "sparse_mask_fine row stride (max_k_blocks * num_int64_per_block) must be multiple of 16 for TMA alignment");
+        TORCH_CHECK((sparse_mask_fine.size(1) * sparse_mask_fine.size(2) * sizeof(int)) % 128 == 0,
+            "sparse_mask_fine row stride (max_k_blocks * num_int32_per_block * sizeof(int)) must be multiple of 128 for TMA alignment");
         
         params.use_sparse_mask = true;
-        params.sparse_mask_fine = sparse_mask_fine.data_ptr<int64_t>();
+        params.sparse_mask_fine = sparse_mask_fine.data_ptr<int>();
         params.sparse_mask_max_k_blocks = sparse_mask_fine.size(1);
-        params.sparse_mask_num_int64_per_block = sparse_mask_fine.size(2);
         params.sparse_mask_fine_k_stride = sparse_mask_fine.stride(1);
         params.sparse_mask_fine_q_stride = sparse_mask_fine.stride(0);
         

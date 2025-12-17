@@ -165,8 +165,7 @@ struct Mask {
 
 template <int kBlockM, int kBlockN, bool PackGQA, typename TiledMma, bool SwapAB=false>
 struct SparseMask {
-    using Element = int64_t;
-    static constexpr int kNumInt64PerBlock = (kBlockN + 63) / 64;
+    static constexpr int kNumInt32PerBlock = (kBlockN + 31) / 32;
 
     int const thread_idx;
     int const seqlen_q, seqlen_k;
@@ -187,11 +186,11 @@ struct SparseMask {
     }
 
     // smem_mask_ptr -> current smem in stage
-    //  [kBlockM, kNumInt64PerBlock] (Row-Major)
+    //  [kBlockM, kNumInt32PerBlock] (Row-Major)
     template <bool Seqlenk_mask=false, typename Engine, typename Layout>
     CUTLASS_DEVICE
     void apply(Tensor<Engine, Layout> &tSrS, const int m_block, const int n_block, 
-               int64_t const* __restrict__ smem_mask_ptr) const {
+               int const* __restrict__ smem_mask_ptr) const {
         
         auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
         static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
@@ -202,7 +201,6 @@ struct SparseMask {
         Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
 
         static constexpr int kMmaThreadsPerRow = size<0, 0>(typename TiledMma::AtomLayoutC_TV{});
-        bool const is_k_block_safe = (n_block < max_k_blocks);
         
         #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
@@ -216,20 +214,9 @@ struct SparseMask {
                 global_row_idx = __shfl_sync(0xffffffff, mma_m_idx, m % kMmaThreadsPerRow, kMmaThreadsPerRow);
             }
             
-            uint64_t mask_cache[kNumInt64PerBlock];
-            int const smem_offset = local_row * kNumInt64PerBlock;
+            int const smem_offset = local_row * kNumInt32PerBlock;
 
-            #pragma unroll
-            for (int i = 0; i < kNumInt64PerBlock; ++i) {
-                mask_cache[i] = smem_mask_ptr[smem_offset + i];
-            }
-
-            bool const is_row_safe = (global_row_idx < seqlen_q) && is_k_block_safe;
-
-            if (!is_row_safe) {
-                 #pragma unroll
-                 for (int i = 0; i < kNumInt64PerBlock; ++i) mask_cache[i] = 0ull;
-            }
+            bool const is_row_safe = (global_row_idx < seqlen_q);
             
             #pragma unroll
             for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
@@ -241,9 +228,9 @@ struct SparseMask {
                 }
 
                 is_valid = is_valid && is_row_safe;
-                int const word_idx = token_in_block / 64;
-                int const bit_idx = token_in_block % 64;
-                bool const mask_bit = (mask_cache[word_idx] >> bit_idx) & 1;
+                int const word_idx = token_in_block / 32;
+                int const bit_idx = token_in_block % 32;
+                bool const mask_bit = ((smem_mask_ptr[smem_offset + word_idx]) >> bit_idx) & 1;
                 bool const final_keep = is_valid && mask_bit;
                 tSrS_rowcol(m, n) = final_keep ? tSrS_rowcol(m, n) : -INFINITY;
             }

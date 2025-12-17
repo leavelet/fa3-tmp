@@ -35,25 +35,25 @@ def prepare_mask(
         q_tile_size: Q tile size (kBlockM)
 
     Returns:
-        fine_mask: [total_q, max_k_blocks, num_int64_per_block] int64
+        fine_mask: [total_q, max_k_blocks, num_int32_per_block] int32
             Bitmap for each Q token, where each bit corresponds to a K token
     """
     device = topk_indices.device
 
     import math
-    num_int64_per_block = (k_block_size + 63) // 64
+    num_int32_per_block = (k_block_size + 31) // 32
     max_k_blocks = (max_seqlen_k + k_block_size - 1) // k_block_size
-    # Pad max_k_blocks so that (max_k_blocks * num_int64_per_block) % 16 == 0
-    # This is required for TMA 128-byte alignment (16 int64_t = 128 bytes)
-    alignment = 16 // math.gcd(16, num_int64_per_block)
+    # Pad max_k_blocks so that (max_k_blocks * num_int32_per_block * sizeof(int)) % 128 == 0
+    # This is required for TMA 128-byte alignment (32 int32_t = 128 bytes)
+    alignment = 32 // math.gcd(32, num_int32_per_block)
     max_k_blocks = ((max_k_blocks + alignment - 1) // alignment) * alignment
     num_q_tiles = (total_q + q_tile_size - 1) // q_tile_size
 
     # IMPORTANT: Generate fine mask on CPU, because single element |= operations
     # on CUDA tensors are unreliable (read-modify-write latency issues may cause lost writes).
     fine_mask = torch.zeros(
-        total_q, max_k_blocks, num_int64_per_block,
-        dtype=torch.int64, device='cpu'  # Create on CPU
+        total_q, max_k_blocks, num_int32_per_block,
+        dtype=torch.int32, device='cpu'  # Create on CPU
     )
 
     # Move topk_indices to CPU for faster access during iteration
@@ -67,8 +67,8 @@ def prepare_mask(
             if k_idx_val >= 0 and k_idx_val < max_seqlen_k:
                 block_idx = k_idx_val // k_block_size
                 token_in_block = k_idx_val % k_block_size
-                word_idx = token_in_block // 64
-                bit_idx = token_in_block % 64
+                word_idx = token_in_block // 32
+                bit_idx = token_in_block % 32
                 # Use OR operation to set bit (works correctly on CPU)
                 fine_mask[q_idx, block_idx, word_idx] |= (1 << bit_idx)
 
