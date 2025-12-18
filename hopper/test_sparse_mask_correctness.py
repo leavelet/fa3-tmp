@@ -16,12 +16,45 @@ import torch
 import torch.nn.functional as F
 
 
+def get_bit_position_original(token_in_block: int, kBlockN: int) -> tuple[int, int]:
+    """Get word_idx and bit_idx for original layout."""
+    word_idx = token_in_block // 32
+    bit_idx = token_in_block % 32
+    return word_idx, bit_idx
+
+
+def get_bit_position_reordered(token_in_block: int, kBlockN: int) -> tuple[int, int]:
+    """
+    Get word_idx and bit_idx for reordered layout.
+    
+    Reordered layout groups bits by quad_lane for optimal GMMA access.
+    Uses general formula that works for any kBlockN:
+    
+    For kBlockN=128 (4 words, 32 bits per quad_lane):
+      - word0: quad_lane 0, word1: quad_lane 1, word2: quad_lane 2, word3: quad_lane 3
+    For kBlockN=64 (2 words, 16 bits per quad_lane):
+      - word0 low 16: quad_lane 0, word0 high 16: quad_lane 1
+      - word1 low 16: quad_lane 2, word1 high 16: quad_lane 3
+    """
+    bits_per_quad_lane = kBlockN // 4
+    quad_lanes_per_word = 32 // bits_per_quad_lane
+    
+    quad_lane = (token_in_block % 8) // 2  # 0-3
+    v = token_in_block // 8                 # which 8-column block
+    local_bit = token_in_block % 2          # offset within 2-column pair
+    
+    word_idx = quad_lane // quad_lanes_per_word
+    bit_idx = (quad_lane % quad_lanes_per_word) * bits_per_quad_lane + (v * 2 + local_bit)
+    return word_idx, bit_idx
+
+
 def prepare_mask(
     topk_indices: torch.Tensor,      # [total_q, topk] int32, -1 indicates invalid
     total_q: int,
     max_seqlen_k: int,
     k_block_size: int,               # kBlockN, determined by tile_size
     q_tile_size: int,                # kBlockM, determined by tile_size
+    reorder: bool = False,           # Whether to use reordered layout for GMMA access
 ) -> torch.Tensor:
     """
     Generates the sparse mask required by FA3 based on topk indices.
@@ -33,6 +66,8 @@ def prepare_mask(
         max_seqlen_k: Maximum sequence length of K
         k_block_size: K block size (kBlockN)
         q_tile_size: Q tile size (kBlockM)
+        reorder: Whether to use reordered layout for optimal GMMA access (default: False)
+                 Set to True when passing to FA3 kernel.
 
     Returns:
         fine_mask: [total_q, max_k_blocks, num_int32_per_block] int32
@@ -59,6 +94,9 @@ def prepare_mask(
     # Move topk_indices to CPU for faster access during iteration
     topk_indices_cpu = topk_indices.cpu()
 
+    # Select bit position calculation function based on reorder flag
+    get_bit_position = get_bit_position_reordered if reorder else get_bit_position_original
+
     # Use loop + OR operation to correctly set the bitmap
     # On CPU, |= is a correct in-place operation
     for q_idx in range(total_q):
@@ -67,8 +105,7 @@ def prepare_mask(
             if k_idx_val >= 0 and k_idx_val < max_seqlen_k:
                 block_idx = k_idx_val // k_block_size
                 token_in_block = k_idx_val % k_block_size
-                word_idx = token_in_block // 32
-                bit_idx = token_in_block % 32
+                word_idx, bit_idx = get_bit_position(token_in_block, k_block_size)
                 # Use OR operation to set bit (works correctly on CPU)
                 fine_mask[q_idx, block_idx, word_idx] |= (1 << bit_idx)
 
@@ -449,8 +486,9 @@ def test_sparse_attention_correctness():
 
         # Generate mask
         # Note: Use max_seqlen_k to calculate max_k_blocks (not total_k)
+        # reorder=True is required for FA3 kernel which uses reordered layout for GMMA access
         fine_mask = prepare_mask(
-            topk_indices, total_q, max_seqlen_k, kBlockN, kBlockM
+            topk_indices, total_q, max_seqlen_k, kBlockN, kBlockM, reorder=True
         )
 
         # Compute reference output (supports varlen, computed per batch)
@@ -662,13 +700,13 @@ def test_all_valid_mask():
     print(f"topk_indices shape: {topk_indices.shape}")  # [seq_q, seq_k]
 
     # Generate mask (all 1s)
+    # reorder=True is required for FA3 kernel which uses reordered layout for GMMA access
     fine_mask = prepare_mask(
-        topk_indices, seq_q, seq_k, kBlockN, kBlockM
+        topk_indices, seq_q, seq_k, kBlockN, kBlockM, reorder=True
     )
     print(f"fine_mask shape: {fine_mask.shape}")
 
     # Verify fine_mask is indeed all 1s
-    expected_bits = seq_q * seq_k
     actual_bits = 0
     for q_idx in range(seq_q):
         for block_idx in range(fine_mask.shape[1]):
