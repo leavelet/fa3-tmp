@@ -252,17 +252,13 @@ struct SparseMask {
                 uint32_t r_mask_cache[kNumInt32PerBlock];
                 const int smem_offset = local_row * kNumInt32PerBlock;
                 #pragma unroll
-                for (int i = 0; i < kNumInt32PerBlock; ++i) {
-                    r_mask_cache[i] = smem_mask_ptr[smem_offset + i];
-                }
-                #pragma unroll
                 for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                     int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
                     
                     int const word_idx = token_in_block / 32;
                     int const bit_idx = token_in_block % 32;
 
-                    bool const mask_bit = (r_mask_cache[word_idx] >> bit_idx) & 1;
+                    bool const mask_bit = (smem_mask_ptr[smem_offset + word_idx] >> bit_idx) & 1;
                     
                     if constexpr (Seqlenk_mask) {
                         const bool is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
