@@ -186,25 +186,41 @@ struct SparseMask {
     }
 
     // smem_mask_ptr -> current smem in stage
-    //  [kBlockM, kNumInt32PerBlock] (Row-Major)
+    // Reordered layout: bits are grouped by quad_lane for optimal GMMA access
+    //   For kBlockN=128 (4 words, 32 bits per quad_lane):
+    //     - word0: quad_lane 0, word1: quad_lane 1, word2: quad_lane 2, word3: quad_lane 3
+    //   For kBlockN=64 (2 words, 16 bits per quad_lane):
+    //     - word0 low 16: quad_lane 0, word0 high 16: quad_lane 1
+    //     - word1 low 16: quad_lane 2, word1 high 16: quad_lane 3
     template <bool Seqlenk_mask=false, typename Engine, typename Layout>
     CUTLASS_DEVICE
     void apply(Tensor<Engine, Layout> &tSrS, const int m_block, const int n_block, 
                uint32_t const* __restrict__ smem_mask_ptr) const {
         
         auto thread_mma = TiledMma{}.get_thread_slice(thread_idx);
+        auto thread0_mma = TiledMma{}.get_thread_slice(_0{});
         static constexpr int Row = !SwapAB ? 0 : 1, Col = !SwapAB ? 1 : 0;
             
         Tensor cS = cute::make_identity_tensor(Shape<Int<!SwapAB ? kBlockM : kBlockN>, Int<!SwapAB ? kBlockN : kBlockM>>{});
         Tensor tScS = thread_mma.partition_C(cS);
+        Tensor t0ScS = thread0_mma.partition_C(cS);
         Tensor tSrS_rowcol = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tSrS.layout()));
         Tensor tScS_rowcol = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(tScS.layout()));
+        Tensor t0ScS_rowcol = make_tensor(t0ScS.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SwapAB>(t0ScS.layout()));
 
         static constexpr int kMmaThreadsPerRow = size<0, 0>(typename TiledMma::AtomLayoutC_TV{});
 
+        // Compute quad_lane from thread_col_offset (compile-time derivable per thread)
+        // quad_lane 0,1,2,3 have thread_col_offset 0,2,4,6 respectively
+        int const thread_col_offset = get<Col>(tScS_rowcol(_0{}, _0{}));
+        int const quad_lane = thread_col_offset / 2;
+
+        // For seqlenk_mask: use thread0's column indices (compile-time known) with adjusted limit
+        int const seqlenk_col_limit = seqlen_k - n_block * kBlockN - thread_col_offset;
+
         const bool is_block_safe = n_block < max_k_blocks;
         
-        // # don't unroll to avoid register pressure
+        #pragma unroll
         for (int m = 0; m < size<0>(tSrS_rowcol); ++m) {
             int local_row = get<Row>(tScS_rowcol(m, _0{}));
             
@@ -217,58 +233,83 @@ struct SparseMask {
             }
 
             bool const is_row_safe = (global_row_idx < seqlen_q) && is_block_safe;
-
-            if constexpr (kNumInt32PerBlock == 4) {
-                auto vec_ptr = reinterpret_cast<const uint4*>(smem_mask_ptr + local_row * kNumInt32PerBlock);
-                auto v = *vec_ptr; 
+            if (!is_row_safe) {
                 #pragma unroll
                 for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
-                    int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
-                    
-                    int const word_idx = token_in_block / 32;
-                    int const bit_idx = token_in_block % 32;
-                    uint32_t target_word;
-                    if (word_idx == 0) target_word = v.x;
-                    else if (word_idx == 1) target_word = v.y;
-                    else if (word_idx == 2) target_word = v.z;
-                    else target_word = v.w;
+                    tSrS_rowcol(m, n) = -INFINITY;
+                }
+                continue;
+            }
 
-                    bool const mask_bit = (target_word >> bit_idx) & 1;
+            if constexpr (kBlockN == 128) {
+                // Reordered layout: each quad_lane's 32 bits are in one word
+                // Read only the word needed by this thread's quad_lane
+                uint32_t const mask_word = smem_mask_ptr[local_row * 4 + quad_lane];
+                
+                #pragma unroll
+                for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                    // In reordered layout, bit index = n (compile-time known!)
+                    bool const mask_bit = (mask_word >> n) & 1;
                     
                     if constexpr (Seqlenk_mask) {
-                        const bool is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
-                        bool const final_keep = is_valid && mask_bit && is_row_safe;
+                        // Use thread0's column index (compile-time known) with adjusted limit
+                        int const col0 = int(get<Col>(t0ScS_rowcol(_0{}, n)));
+                        bool const is_valid = col0 < seqlenk_col_limit;
+                        bool const final_keep = is_valid && mask_bit;
                         if (!final_keep) {
                             tSrS_rowcol(m, n) = -INFINITY;
                         }
                     } else {
-                        bool const final_keep = mask_bit && is_row_safe;
+                        if (!mask_bit) {
+                            tSrS_rowcol(m, n) = -INFINITY;
+                        }
+                    }
+                }
+            } else if constexpr (kBlockN == 64) {
+                // Reordered layout: quad_lane 0,1 share word0, quad_lane 2,3 share word1
+                // Each quad_lane gets 16 bits (low or high half)
+                int const word_idx = quad_lane / 2;
+                int const half_idx = quad_lane % 2;
+                uint32_t const full_word = smem_mask_ptr[local_row * 2 + word_idx];
+                uint32_t const mask_word = half_idx ? (full_word >> 16) : full_word;
+                
+                #pragma unroll
+                for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
+                    // In reordered layout, bit index = n (compile-time known!)
+                    bool const mask_bit = (mask_word >> n) & 1;
+                    
+                    if constexpr (Seqlenk_mask) {
+                        int const col0 = int(get<Col>(t0ScS_rowcol(_0{}, n)));
+                        bool const is_valid = col0 < seqlenk_col_limit;
+                        bool const final_keep = is_valid && mask_bit;
                         if (!final_keep) {
+                            tSrS_rowcol(m, n) = -INFINITY;
+                        }
+                    } else {
+                        if (!mask_bit) {
                             tSrS_rowcol(m, n) = -INFINITY;
                         }
                     }
                 }
             } else {
-                uint32_t r_mask_cache[kNumInt32PerBlock];
-                const int smem_offset = local_row * kNumInt32PerBlock;
+                // General case for other kBlockN values (fallback to original logic)
+                // This assumes the mask is NOT reordered for non-standard sizes
                 #pragma unroll
                 for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                     int const token_in_block = int(get<Col>(tScS_rowcol(m, n)));
-                    
                     int const word_idx = token_in_block / 32;
                     int const bit_idx = token_in_block % 32;
 
-                    bool const mask_bit = (smem_mask_ptr[smem_offset + word_idx] >> bit_idx) & 1;
+                    bool const mask_bit = (smem_mask_ptr[local_row * kNumInt32PerBlock + word_idx] >> bit_idx) & 1;
                     
                     if constexpr (Seqlenk_mask) {
-                        const bool is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
-                        bool const final_keep = is_valid && mask_bit && is_row_safe;
+                        bool const is_valid = (n_block * kBlockN + token_in_block < seqlen_k);
+                        bool const final_keep = is_valid && mask_bit;
                         if (!final_keep) {
                             tSrS_rowcol(m, n) = -INFINITY;
                         }
                     } else {
-                        bool const final_keep = mask_bit && is_row_safe;
-                        if (!final_keep) {
+                        if (!mask_bit) {
                             tSrS_rowcol(m, n) = -INFINITY;
                         }
                     }
