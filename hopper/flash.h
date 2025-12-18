@@ -165,6 +165,18 @@ struct Flash_fwd_params : public Qkv_params {
 
     int arch;
     int num_sm;
+
+    // Sparse Mask for Masked MHA (topk-based sparse attention)
+    int * __restrict__ sparse_mask_fine;       // [total_q, max_k_blocks, num_int32_per_block] bitmap
+    
+    int sparse_mask_k_block_size;                  // kBlockN (should match tile size)
+    int sparse_mask_q_tile_size;                   // kBlockM (should match tile size)
+    int sparse_mask_max_k_blocks;                  // ceil(max_seqlen_k / kBlockN)
+    
+    int sparse_mask_fine_k_stride;             // = num_int32_per_block
+    int sparse_mask_fine_q_stride;             // = max_k_blocks * num_int32_per_block
+    
+    bool use_sparse_mask;                          // whether to use sparse mask
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
